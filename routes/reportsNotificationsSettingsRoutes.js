@@ -16,9 +16,10 @@ import ActivityLog from '../models/ActivityLog.js';
 import User from '../models/User.js';
 import Role from '../models/Role.js';
 import CompanySetting from '../models/CompanySetting.js';
+import { uploadProductImage } from '../middleware/upload.js';
 import { isMongoConnected } from '../config/db.js';
 import { store } from '../store/inMemoryStore.js';
-import { authMiddleware, requirePermission, requireRole, validateRequest } from '../middleware/auth.js';
+import { authMiddleware, requirePermission, requireRole, requireWebsiteManagement, validateRequest } from '../middleware/auth.js';
 import { canManageTargetUser } from '../config/rbac.js';
 import { buildDateRangeFilter, computeStatusByEndDate, escapeRegex, logActivity, safeDaysRemaining } from '../utils/crmHelpers.js';
 import { runAmcExpirySweep, runFollowUpNotificationSweep } from '../utils/notificationScheduler.js';
@@ -46,7 +47,7 @@ router.get('/reports/:type', authMiddleware, requirePermission('reports:view'), 
         byStatus[r.status] = (byStatus[r.status] || 0) + 1;
         bySource[r.leadSource || 'Website'] = (bySource[r.leadSource || 'Website'] || 0) + 1;
       });
-      const convertedCount = records.filter((r) => r.status === 'Converted').length;
+      const convertedCount = records.filter((r) => ['Converted', 'Won'].includes(r.status)).length;
       const conversionRate = records.length ? Number(((convertedCount / records.length) * 100).toFixed(1)) : 0;
 
       return res.json({
@@ -495,12 +496,28 @@ router.get('/settings/company', authMiddleware, async (_req, res) => {
   }
 });
 
-router.put('/settings/company', authMiddleware, requireRole('Super Admin', 'Admin'), async (req, res) => {
+router.put('/settings/company', authMiddleware, requireWebsiteManagement, uploadProductImage.single('companyLogo'), async (req, res) => {
   try {
+    const allowedFields = ['companyName', 'description', 'logoUrl', 'proprietor', 'email', 'primaryPhone', 'secondaryPhone', 'whatsappNumber', 'address', 'businessHours', 'copyrightText', 'footerTagline', 'quickLinks', 'footerVisible', 'footerSections', 'socialLinks', 'homepageSections', 'whyChooseUs', 'officeAddress', 'googleMaps', 'timeSlots', 'warrantyReminderDays', 'amcReminderDays', 'gstNumber'];
+    const update = Object.fromEntries(Object.entries(req.body || {}).filter(([key]) => allowedFields.includes(key)));
+    if (req.file) update.logoUrl = `/uploads/${req.file.filename}`;
+    if (update.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(update.email)) return res.status(400).json({ success: false, message: 'Enter a valid email address.' });
+    if (update.companyName && String(update.companyName).length > 120) return res.status(400).json({ success: false, message: 'Company name is too long.' });
+    const mapsUrl = update.googleMaps?.directionsUrl;
+    if (mapsUrl && !/^https?:\/\/.+/i.test(String(mapsUrl).trim())) {
+      return res.status(400).json({ success: false, message: 'Google Maps URL must start with http:// or https://.' });
+    }
+    if (update.socialLinks && typeof update.socialLinks === 'object') {
+      for (const [net, url] of Object.entries(update.socialLinks)) {
+        if (url && !/^https?:\/\/.+/i.test(String(url).trim())) {
+          return res.status(400).json({ success: false, message: `Invalid ${net} URL. Must start with http:// or https://.` });
+        }
+      }
+    }
     if (isMongoConnected()) {
       const updated = await CompanySetting.findOneAndUpdate(
         { key: 'default' },
-        { ...req.body, key: 'default' },
+        { $set: { ...update, key: 'default' } },
         { upsert: true, new: true }
       );
       await logActivity({
@@ -512,7 +529,7 @@ router.put('/settings/company', authMiddleware, requireRole('Super Admin', 'Admi
       });
       return res.json({ success: true, data: updated });
     }
-    store.companySettings = { ...store.companySettings, ...req.body };
+    store.companySettings = { ...store.companySettings, ...update };
     res.json({ success: true, data: store.companySettings });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });

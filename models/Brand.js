@@ -8,8 +8,10 @@ const brandSchema = new mongoose.Schema(
     description: { type: String, default: '' },
     tagline: { type: String, default: '' },
     origin: { type: String, default: '' },
-    authorizedPartner: { type: Boolean, default: true },
+    authorizedPartner: { type: Boolean, default: false },
     logoUrl: { type: String, default: '' },
+    order: { type: Number, default: 0 },
+    featured: { type: Boolean, default: true },
     categories: [{ type: String }],
     status: { type: String, enum: ['Active', 'Inactive'], default: 'Active' }
   },

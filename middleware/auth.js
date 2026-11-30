@@ -20,6 +20,35 @@ export const normalizeRole = (role = '') => normalizeRoleName(role);
 
 export const ROLE_PERMISSIONS_MAP = ROLE_DEFAULTS_BY_NAME;
 
+const AUTH_META_TTL_MS = 30000;
+const roleCache = new Map();
+let featureFlagsCache = { value: null, expiresAt: 0 };
+
+export const invalidateAuthCaches = () => {
+  roleCache.clear();
+  featureFlagsCache = { value: null, expiresAt: 0 };
+};
+
+const getCachedRoleDoc = async (roleId, normalizedRole) => {
+  const key = String(roleId || normalizedRole);
+  const hit = roleCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.value;
+  const doc =
+    (roleId ? await Role.findById(roleId).select('permissions').lean() : null) ||
+    (await Role.findOne({ name: normalizedRole }).select('permissions').lean());
+  roleCache.set(key, { value: doc, expiresAt: Date.now() + AUTH_META_TTL_MS });
+  return doc;
+};
+
+const getCachedFeatureFlags = async () => {
+  if (featureFlagsCache.value && featureFlagsCache.expiresAt > Date.now()) {
+    return featureFlagsCache.value;
+  }
+  const flags = await getFeatureFlags(CompanySetting);
+  featureFlagsCache = { value: flags, expiresAt: Date.now() + AUTH_META_TTL_MS };
+  return flags;
+};
+
 export const authMiddleware = async (req, res, next) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -31,7 +60,9 @@ export const authMiddleware = async (req, res, next) => {
     const decoded = jwt.verify(token, getJwtSecret());
 
     if (isMongoConnected() && decoded.id && /^[a-f\d]{24}$/i.test(decoded.id)) {
-      const liveUser = await User.findById(decoded.id);
+      const liveUser = await User.findById(decoded.id)
+        .select('username email name phone role roleId roleRef designation department employeeId employeeRef reportingManager isActive portalAccess mustChangePassword tokenVersion permissions deniedPermissions temporaryAccess')
+        .lean();
       if (!liveUser) {
         return res.status(401).json({ success: false, message: 'Account not found or session expired.' });
       }
@@ -55,27 +86,23 @@ export const authMiddleware = async (req, res, next) => {
       }
 
       const normalizedRole = normalizeRoleName(liveUser.role);
-      const roleDoc =
-        (liveUser.roleId || liveUser.roleRef
-          ? await Role.findById(liveUser.roleId || liveUser.roleRef)
-          : null) || (await Role.findOne({ name: normalizedRole }));
-
-      const empDoc =
-        (liveUser.employeeRef ? await Employee.findById(liveUser.employeeRef) : null) ||
-        (await Employee.findOne({ $or: [{ userId: liveUser._id }, { userRef: liveUser._id }, { email: liveUser.email }] }));
-
-      const [effectivePerms, featureFlags] = await Promise.all([
-        Promise.resolve(
-          computeEffectivePermissions({
-            roleName: normalizedRole,
-            rolePermissions: roleDoc?.permissions,
-            userPermissions: liveUser.permissions,
-            deniedPermissions: liveUser.deniedPermissions,
-            temporaryAccess: liveUser.temporaryAccess
-          })
-        ),
-        getFeatureFlags(CompanySetting)
+      const [roleDoc, empDoc, featureFlags] = await Promise.all([
+        getCachedRoleDoc(liveUser.roleId || liveUser.roleRef, normalizedRole),
+        liveUser.employeeRef
+          ? Employee.findById(liveUser.employeeRef).select('phone designation department employeeId reportingManager').lean()
+          : Employee.findOne({ $or: [{ userId: liveUser._id }, { userRef: liveUser._id }, { email: liveUser.email }] })
+              .select('phone designation department employeeId reportingManager')
+              .lean(),
+        getCachedFeatureFlags()
       ]);
+
+      const effectivePerms = computeEffectivePermissions({
+        roleName: normalizedRole,
+        rolePermissions: roleDoc?.permissions,
+        userPermissions: liveUser.permissions,
+        deniedPermissions: liveUser.deniedPermissions,
+        temporaryAccess: liveUser.temporaryAccess
+      });
 
       req.user = {
         id: liveUser._id.toString(),
@@ -157,6 +184,13 @@ export const requireRole = (...allowedRoles) => (req, res, next) => {
 };
 
 export const requirePermission = (permission) => authorize(permission);
+
+export const requireWebsiteManagement = (req, res, next) => {
+  const role = normalizeRoleName(req.user?.role);
+  const permissions = req.user?.permissions || [];
+  if (role === 'Super Admin' || role === 'Admin' || permissions.includes('*') || permissions.includes('website.manage')) return next();
+  return res.status(403).json({ success: false, message: 'Website management access is required.' });
+};
 
 /**
  * Resolves the list of Employee ObjectIds visible to the current user for Team / Own scope queries.

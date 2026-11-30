@@ -11,6 +11,7 @@
     "migrate:up": "node cli/migrate.js up",
     "migrate:down": "node cli/migrate.js down",
     "seed:users": "node seeders/userSeeder.js",
+    "seed:website": "node seeders/websiteContentSeeder.js",
     "import:master": "node seeders/masterDataImporter.js"
   },
   "dependencies": {

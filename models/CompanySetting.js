@@ -4,7 +4,9 @@ const companySettingSchema = new mongoose.Schema(
   {
     key: { type: String, default: 'default', unique: true },
     companyName: { type: String, default: 'TRUE POWER SOLUTIONS' },
-    proprietor: { type: String, default: 'A. LOGANATHAN B.E.' },
+    description: { type: String, default: 'TRUE POWER SOLUTIONS provides water pump, pressure booster, electric motor, heat pump, water heater, rainwater filtration and water softener solutions for residential and commercial customers in Salem, Tamil Nadu.' },
+    logoUrl: { type: String, default: '/assets/images/tps-logo.png' },
+    proprietor: { type: String, default: 'A. Loganathan B.E.' },
     email: { type: String, default: 'loganengg@gmail.com' },
     primaryPhone: { type: String, default: '9159787878' },
     secondaryPhone: { type: String, default: '9486666645' },
@@ -12,6 +14,19 @@ const companySettingSchema = new mongoose.Schema(
     address: {
       type: String,
       default: '99/87, Swarnapuri Annexe, Near ANS Dhivyam, Omalur Main Road, Kuranguchavadi, Salem – 636 004, Tamil Nadu, India.'
+    },
+    copyrightText: { type: String, default: 'Copyright © 2026 TRUE POWER SOLUTIONS. All rights reserved.' },
+    footerTagline: { type: String, default: 'Authorised Channel Partner – Salem, Tamil Nadu.' },
+    quickLinks: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    footerVisible: { type: Boolean, default: true },
+    footerSections: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    socialLinks: { type: mongoose.Schema.Types.Mixed, default: {} },
+    homepageSections: { type: mongoose.Schema.Types.Mixed, default: {} },
+    whyChooseUs: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    officeAddress: { type: mongoose.Schema.Types.Mixed, default: {} },
+    googleMaps: {
+      embedUrl: { type: String, default: '' },
+      directionsUrl: { type: String, default: '' }
     },
     businessHours: { type: String, default: 'Monday – Saturday: 9:00 AM – 8:00 PM | Sunday: On-Call Support' },
     gstNumber: { type: String, default: '' },

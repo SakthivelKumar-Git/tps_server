@@ -22,6 +22,7 @@ import {
 } from '../middleware/auth.js';
 import { canManageTargetUser } from '../config/rbac.js';
 import { nextSequenceId } from '../utils/sequence.js';
+import { validateContactFields } from '../utils/validators.js';
 import { getFeatureFlags } from '../config/featureFlags.js';
 import CompanySetting from '../models/CompanySetting.js';
 import { escapeRegex, logActivity, parsePagination, stripImmutableFields } from '../utils/crmHelpers.js';
@@ -99,6 +100,13 @@ router.post(
   validateRequest,
   async (req, res) => {
     try {
+      const check = validateContactFields(
+        { phone: req.body.phone, email: req.body.email },
+        { phoneRequired: true, emailRequired: false }
+      );
+      if (!check.valid) {
+        return res.status(400).json({ success: false, message: check.message, errors: check.errors });
+      }
       const dealerId = await nextSequenceId('TPS-DLR');
       const dealerCode = req.body.dealerCode ? String(req.body.dealerCode).trim().toUpperCase() : undefined;
       if (isMongoConnected()) {
@@ -214,7 +222,7 @@ router.get('/employees', authMiddleware, authorizeAny('employees.view', 'employe
     if (isMongoConnected()) {
       const query = {};
       const perms = req.user.permissions || [];
-      const flags = await getFeatureFlags(CompanySetting);
+      const flags = req.user.featureFlags || {};
       const canSeePayroll =
         flags.hrManagementEnabled &&
         (perms.includes('*') || perms.includes('payroll.viewAll') || perms.includes('payroll.manage'));
@@ -239,19 +247,56 @@ router.get('/employees', authMiddleware, authorizeAny('employees.view', 'employe
         ];
       }
       const projection = canSeePayroll
-        ? '-passwordHash -password -passwordPlain'
-        : '-passwordHash -password -passwordPlain -salary -salaryReference';
-      const [data, total] = await Promise.all([
-        Employee.find(query)
-          .select(projection)
-          .sort({ [sortBy]: sortOrder })
-          .skip(skip)
-          .limit(limit),
-        Employee.countDocuments(query)
+        ? '-passwordHash -password -passwordPlain -__v'
+        : '-passwordHash -password -passwordPlain -salary -salaryReference -__v';
+      const data = await Employee.find(query)
+        .select(projection)
+        .sort({ [sortBy]: sortOrder })
+        .skip(skip)
+        .limit(limit)
+        .lean();
+
+      const empObjectIds = data.map((e) => e._id);
+      const empEmails = data.map((e) => (e.email || '').toLowerCase()).filter(Boolean);
+      const [total, linkedUsers] = await Promise.all([
+        page === 1 && data.length < limit ? Promise.resolve(data.length) : Employee.countDocuments(query),
+        empObjectIds.length
+          ? User.find({
+              $or: [
+                { employeeRef: { $in: empObjectIds } },
+                ...(empEmails.length ? [{ email: { $in: empEmails } }] : [])
+              ]
+            })
+              .select('_id employeeRef email role isActive portalAccess lastLogin')
+              .lean()
+          : Promise.resolve([])
       ]);
+
+      const userByEmpId = new Map();
+      const userByEmail = new Map();
+      linkedUsers.forEach((u) => {
+        if (u.employeeRef) userByEmpId.set(String(u.employeeRef), u);
+        if (u.email) userByEmail.set(u.email.toLowerCase(), u);
+      });
+      const enriched = data.map((emp) => {
+        const linked = userByEmpId.get(String(emp._id)) || (emp.email ? userByEmail.get(emp.email.toLowerCase()) : null);
+        return {
+          ...emp,
+          id: emp._id.toString(),
+          userAccount: linked
+            ? {
+                id: linked._id.toString(),
+                role: linked.role,
+                isActive: linked.isActive,
+                portalAccess: linked.portalAccess !== false,
+                lastLogin: linked.lastLogin || null
+              }
+            : null
+        };
+      });
       return res.json({
         success: true,
-        data,
+        data: enriched,
         pagination: { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) }
       });
     }
@@ -437,6 +482,16 @@ router.post(
 router.put('/employees/:id', authMiddleware, requirePermission('employees:edit'), async (req, res) => {
   try {
     const update = stripImmutableFields(req.body);
+    const check = validateContactFields(
+      {
+        phone: update.phone !== undefined ? update.phone : undefined,
+        email: update.email !== undefined ? update.email : undefined
+      },
+      { phoneRequired: update.phone !== undefined, emailRequired: false }
+    );
+    if (!check.valid) {
+      return res.status(400).json({ success: false, message: check.message, errors: check.errors });
+    }
     delete update.employeeId;
     delete update.portalPassword;
     if (update.salary !== undefined && update.salary !== '') {
