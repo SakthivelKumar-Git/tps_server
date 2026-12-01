@@ -40,10 +40,12 @@ export const WEBSITE_SERVICES = [
 }));
 
 export const WEBSITE_WHY_CHOOSE_US = [
-  { title: 'Authorised Brand Partners', description: 'Access the represented pump, motor, heat pump, rainwater filter, controller, and water softener brands.' },
-  { title: 'Residential & Commercial Support', description: 'Water system solutions for residential and commercial customers in Salem, Tamil Nadu.' },
-  { title: 'Installation & Commissioning', description: 'Installation support for heat pumps, RO plants, water softeners, rainwater systems, and solar water heaters.' },
-  { title: 'Repair & Preventive Maintenance', description: 'Pressure pump repair, pump motor servicing, controller installation, and preventive maintenance.' }
+  { title: 'Authorised Brand Partners', description: 'Access to represented pump, motor, heat pump, rainwater filtration, controller and water softener brands.' },
+  { title: 'Residential & Commercial Solutions', description: 'Water system solutions for residential properties, commercial buildings and business requirements across Salem and surrounding areas.' },
+  { title: 'Installation & Commissioning', description: 'Professional installation and commissioning support for pumps, RO plants, heat pumps, water softeners and related systems.' },
+  { title: 'Repair & Preventive Maintenance', description: 'Reliable pump repair, motor servicing, controller installation and preventive maintenance.' },
+  { title: 'Technical Consultation', description: 'Expert assistance with product selection, pump sizing, system requirements and suitable equipment recommendations.' },
+  { title: 'Customer Support & Service', description: 'Responsive customer support for service enquiries, maintenance requirements and technical assistance.' }
 ];
 
 export const seedWebsiteContent = async () => {
@@ -52,13 +54,13 @@ export const seedWebsiteContent = async () => {
   if (alreadySeeded) return;
   const company = {
     companyName: 'TRUE POWER SOLUTIONS',
-    description: 'TRUE POWER SOLUTIONS provides water pump, pressure booster, electric motor, heat pump, water heater, rainwater filtration and water softener solutions for residential and commercial customers in Salem, Tamil Nadu.',
+    description: 'True Power Solutions provides water pump, pressure booster, electric motor, heat pump, solar water heater, rainwater filtration, and water softener solutions for homes and businesses in Salem, Tamil Nadu.',
     logoUrl: '/assets/images/tps-logo.png',
     proprietor: 'A. Loganathan B.E.', email: 'loganengg@gmail.com',
     primaryPhone: '9159787878', secondaryPhone: '9486666645', whatsappNumber: '919159787878',
-    address: '99/87, Swarnapuri Annexe, Near ANS Dhiviyam, Omalur Main Road, Kuranguchavadi, Salem – 636 004, Tamil Nadu, India.',
+    address: '99/87, Swarnapuri Annexe, Near ANS Dhiviyam, Omalur Main Road, Kuranguchavadi, Salem - 636 004, Tamil Nadu, India.',
     copyrightText: 'Copyright © 2026 TRUE POWER SOLUTIONS. All rights reserved.',
-    footerTagline: 'Authorised Channel Partner – Salem, Tamil Nadu.',
+    footerTagline: 'Authorised Channel Partner - Salem, Tamil Nadu.',
     quickLinks: [
       { name: 'Home', path: '/' }, { name: 'About Us', path: '/about' }, { name: 'Services', path: '/services' },
       { name: 'Brands', path: '/brands' }, { name: 'Products', path: '/products' }, { name: 'Projects', path: '/projects' },

@@ -121,7 +121,8 @@ export const authMiddleware = async (req, res, next) => {
         mustChangePassword: Boolean(liveUser.mustChangePassword),
         portalAccess: liveUser.portalAccess !== false,
         permissions: effectivePerms,
-        featureFlags
+        featureFlags,
+        uiPreferences: liveUser.uiPreferences || {}
       };
       return next();
     }

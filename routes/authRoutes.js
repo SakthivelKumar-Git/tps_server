@@ -559,9 +559,17 @@ router.put('/preferences', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: 'No valid preference fields provided.' });
     }
 
-    await User.updateOne({ _id: req.user.id }, { $set: prefs });
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user.id,
+      { $set: prefs },
+      { new: true, select: 'uiPreferences' }
+    );
 
-    res.json({ success: true, message: 'Preferences saved.' });
+    res.json({
+      success: true,
+      message: 'Preferences saved.',
+      uiPreferences: updatedUser?.uiPreferences || {}
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
