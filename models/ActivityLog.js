@@ -26,6 +26,8 @@ const activityLogSchema = new mongoose.Schema(
 activityLogSchema.index({ entityType: 1, entityId: 1 });
 activityLogSchema.index({ module: 1, action: 1 });
 activityLogSchema.index({ performedBy: 1, createdAt: -1 });
+activityLogSchema.index({ userRole: 1, createdAt: -1 });
+activityLogSchema.index({ entityRef: 1 });
 activityLogSchema.index({ createdAt: -1 });
 
 activityLogSchema.set('toJSON', {

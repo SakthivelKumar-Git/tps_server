@@ -30,6 +30,8 @@ const employeeSchema = new mongoose.Schema(
       default: 'Operations'
     },
     serviceArea: { type: String, default: 'Salem City', trim: true },
+    location: { type: String, default: 'Salem', trim: true },
+    shift: { type: mongoose.Schema.Types.ObjectId, ref: 'Shift', default: null },
     reportingManager: { type: mongoose.Schema.Types.ObjectId, ref: 'Employee', default: null },
     salary: { type: Number, default: 0, min: 0 },
     salaryReference: {

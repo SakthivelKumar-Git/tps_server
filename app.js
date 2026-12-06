@@ -24,6 +24,7 @@ import orgRoutes from './routes/orgRoutes.js';
 import masterDataRoutes from './routes/masterDataRoutes.js';
 import reportsNotificationsSettingsRoutes from './routes/reportsNotificationsSettingsRoutes.js';
 import rbacRoutes from './routes/rbacRoutes.js';
+import attendanceRoutes from './routes/attendanceRoutes.js';
 import hrmsRoutes from './routes/hrmsRoutes.js';
 import systemAdminRoutes from './routes/systemAdminRoutes.js';
 
@@ -139,6 +140,7 @@ app.use('/api/service-bookings', serviceBookingsRoutes);
 app.use('/api/service-records', serviceRecordsRoutes);
 app.use('/api/followups', followUpsRoutes);
 app.use('/api/rbac', rbacRoutes);
+app.use('/api/hrms', attendanceRoutes);
 app.use('/api/hrms', hrmsRoutes);
 app.use('/api/system', systemAdminRoutes);
 app.use('/api', warrantiesAmcRoutes);

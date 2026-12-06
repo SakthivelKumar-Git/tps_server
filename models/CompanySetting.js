@@ -58,6 +58,19 @@ const companySettingSchema = new mongoose.Schema(
       amcReminderIntervals: { type: [Number], default: [30, 15, 7, 1] },
       dailyUrgentAmc: { type: Boolean, default: true }
     },
+    attendanceSettings: {
+      defaultShiftStart: { type: String, default: '09:30' },
+      defaultShiftEnd: { type: String, default: '18:30' },
+      requiredWorkingHours: { type: Number, default: 8, min: 1, max: 24 },
+      breakMinutes: { type: Number, default: 60, min: 0, max: 240 },
+      includeBreakInWorkingHours: { type: Boolean, default: false },
+      gracePeriodMinutes: { type: Number, default: 15, min: 0, max: 120 },
+      halfDayThresholdHours: { type: Number, default: 4, min: 0.5, max: 12 },
+      overtimeThresholdHours: { type: Number, default: 9, min: 4, max: 24 },
+      requireClockInPhoto: { type: Boolean, default: true },
+      requireClockOutPhoto: { type: Boolean, default: false },
+      dailyCutoffTime: { type: String, default: '23:59' }
+    },
     // Petrol reimbursement rate for expense tracking
     petrolRatePerKm: { type: Number, default: 5, min: 0 },
     petrolRateUpdatedAt: { type: Date, default: null },

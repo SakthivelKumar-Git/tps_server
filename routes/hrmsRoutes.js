@@ -5,6 +5,7 @@ import Attendance from '../models/Attendance.js';
 import Payroll from '../models/Payroll.js';
 import Payslip from '../models/Payslip.js';
 import Expense from '../models/Expense.js';
+import ExpenseModificationRequest from '../models/ExpenseModificationRequest.js';
 import ExpenseCategory from '../models/ExpenseCategory.js';
 import ExpenseApproval from '../models/ExpenseApproval.js';
 import ExpensePayment from '../models/ExpensePayment.js';
@@ -26,7 +27,7 @@ import {
   validateRequest
 } from '../middleware/auth.js';
 import { uploadReceiptOrMedia } from '../middleware/upload.js';
-import { buildDateRangeFilter, escapeRegex, logActivity, parsePagination } from '../utils/crmHelpers.js';
+import { buildDateRangeFilter, createNotification, escapeRegex, logActivity, parsePagination } from '../utils/crmHelpers.js';
 import { nextSequenceId } from '../utils/sequence.js';
 
 const router = express.Router();
@@ -1010,6 +1011,13 @@ router.put(
       if (!isSuperAdmin && !isOwner && !canManage) {
         return res.status(403).json({ success: false, message: 'You are not authorized to modify this expense.' });
       }
+      // Employees can only directly edit Draft expenses; submitted/approved expenses require a Modification Request
+      if (!isSuperAdmin && !canManage && exp.approvalStatus !== 'Draft') {
+        return res.status(403).json({
+          success: false,
+          message: 'Submitted or approved expenses cannot be edited directly. Please raise an Expense Modification Request.'
+        });
+      }
       // Lock Approved or Paid expenses against unauthorized edits
       if (['Approved', 'Paid'].includes(exp.approvalStatus) && !isSuperAdmin) {
         return res.status(403).json({
@@ -1376,5 +1384,541 @@ router.delete('/expenses/:id', authMiddleware, authorizeAny('expenses.manage', '
     res.status(500).json({ success: false, message: err.message });
   }
 });
+
+// ==================== EXPENSE MODIFICATION / AMENDMENT REQUESTS ====================
+router.get(
+  '/expense-modifications',
+  authMiddleware,
+  authorizeAny('expenses.viewOwn', 'expenses.viewTeam', 'expenses.viewAll', 'expenses.approve', 'expenses.manage', 'financials.view'),
+  async (req, res) => {
+    try {
+      if (!requireMongo(res)) return;
+      const perms = req.user.permissions || [];
+      const canViewAll =
+        req.user.role === 'Super Admin' ||
+        perms.includes('*') ||
+        perms.includes('expenses.viewAll') ||
+        perms.includes('expenses.approve') ||
+        perms.includes('expenses.manage') ||
+        perms.includes('financials.view');
+
+      const query = {};
+      if (!canViewAll || req.query.mine === 'true') {
+        query.employee = req.user.employeeObjectId || '__none__';
+      } else {
+        if (req.query.employeeId) query.employeeId = req.query.employeeId;
+        if (req.query.department && req.query.department !== 'All') query.department = req.query.department;
+      }
+      if (req.query.status && req.query.status !== 'All') {
+        query.status = req.query.status;
+      }
+      const dateFilter = buildDateRangeFilter(req.query.startDate, req.query.endDate);
+      if (dateFilter) query.createdAt = dateFilter;
+
+      if (req.query.search) {
+        const rx = new RegExp(escapeRegex(String(req.query.search).trim()), 'i');
+        query.$or = [
+          { requestId: rx },
+          { expenseId: rx },
+          { employeeName: rx },
+          { modificationReason: rx }
+        ];
+      }
+
+      const data = await ExpenseModificationRequest.find(query).sort({ createdAt: -1 }).limit(200);
+      res.json({ success: true, data });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  }
+);
+
+router.post(
+  '/expense-modifications',
+  authMiddleware,
+  authorizeAny('expenses.createOwn', 'expenses.viewOwn', 'expenses.manage'),
+  uploadReceiptOrMedia.single('receipt'),
+  async (req, res) => {
+    try {
+      if (!requireMongo(res)) return;
+      if (!req.user.employeeObjectId) {
+        return res.status(400).json({ success: false, message: 'No employee profile linked to this account.' });
+      }
+      const { expenseId: expRefId, modificationReason } = req.body;
+      if (!expRefId) {
+        return res.status(400).json({ success: false, message: 'Original expense ID is required.' });
+      }
+      if (!modificationReason || !String(modificationReason).trim()) {
+        return res.status(400).json({ success: false, message: 'Reason for modification is mandatory.' });
+      }
+
+      const exp = await Expense.findById(expRefId);
+      if (!exp) {
+        return res.status(404).json({ success: false, message: 'Original expense not found.' });
+      }
+      const isOwner = String(exp.employee) === String(req.user.employeeObjectId);
+      const isSuperAdmin = req.user.role === 'Super Admin';
+      if (!isOwner && !isSuperAdmin) {
+        return res.status(403).json({ success: false, message: 'You can only request modifications for your own expenses.' });
+      }
+      if (exp.approvalStatus === 'Draft') {
+        return res.status(400).json({ success: false, message: 'Draft expenses can be edited directly without a modification request.' });
+      }
+
+      const existingOpen = await ExpenseModificationRequest.findOne({
+        expense: exp._id,
+        status: { $in: ['Pending Review', 'Additional Information Required'] }
+      });
+      if (existingOpen) {
+        return res.status(409).json({
+          success: false,
+          message: `An open modification request (${existingOpen.requestId}) already exists for this expense.`
+        });
+      }
+
+      const originalSnapshot = {
+        category: exp.category,
+        expenseDate: exp.expenseDate,
+        amount: exp.amount,
+        gstAmount: exp.gstAmount || 0,
+        totalAmount: exp.totalAmount || exp.amount,
+        description: exp.description,
+        paymentMethod: exp.paymentMethod,
+        notes: exp.notes || '',
+        receiptUrl: exp.receiptUrl || '',
+        approvalStatus: exp.approvalStatus,
+        paymentStatus: exp.paymentStatus
+      };
+
+      const requestedChanges = {};
+      if (req.body.category !== undefined && String(req.body.category).trim() !== exp.category) {
+        requestedChanges.category = String(req.body.category).trim();
+      }
+      if (req.body.expenseDate) {
+        const nextDate = new Date(req.body.expenseDate);
+        if (!Number.isNaN(nextDate.getTime()) && nextDate.toISOString().slice(0, 10) !== new Date(exp.expenseDate).toISOString().slice(0, 10)) {
+          requestedChanges.expenseDate = nextDate;
+        }
+      }
+      if (req.body.amount !== undefined && req.body.amount !== '') {
+        const nextAmt = Math.max(0, Number(req.body.amount));
+        if (nextAmt !== Number(exp.amount)) {
+          requestedChanges.amount = nextAmt;
+          requestedChanges.totalAmount = Number((nextAmt + Number(exp.gstAmount || 0)).toFixed(2));
+        }
+      }
+      if (req.body.description !== undefined && String(req.body.description).trim() !== exp.description) {
+        requestedChanges.description = String(req.body.description).trim();
+      }
+      if (req.body.paymentMethod !== undefined && String(req.body.paymentMethod).trim() !== exp.paymentMethod) {
+        requestedChanges.paymentMethod = String(req.body.paymentMethod).trim();
+      }
+      if (req.body.notes !== undefined && String(req.body.notes).trim() !== (exp.notes || '')) {
+        requestedChanges.notes = String(req.body.notes).trim();
+      }
+      const uploadedReceipt = req.file ? `/uploads/${req.file.filename}` : '';
+      if (uploadedReceipt) {
+        requestedChanges.receiptUrl = uploadedReceipt;
+      }
+
+      if (Object.keys(requestedChanges).length === 0) {
+        return res.status(400).json({ success: false, message: 'Please specify at least one changed field.' });
+      }
+
+      const requestId = await nextSequenceId('TPS-EMOD');
+      const created = await ExpenseModificationRequest.create({
+        requestId,
+        expense: exp._id,
+        expenseId: exp.expenseId,
+        employee: exp.employee,
+        employeeId: exp.employeeId,
+        employeeName: exp.employeeName,
+        department: exp.department || req.user.department || '',
+        originalSnapshot,
+        expenseUpdatedAtSnapshot: exp.updatedAt,
+        requestedChanges,
+        modificationReason: String(modificationReason).trim(),
+        employeeNotes: String(req.body.employeeNotes || '').trim(),
+        supportingDocuments: uploadedReceipt ? [uploadedReceipt] : [],
+        status: 'Pending Review',
+        auditHistory: [
+          {
+            action: 'MODIFICATION_REQUESTED',
+            status: 'Pending Review',
+            by: req.user.id,
+            byName: req.user.name,
+            note: String(modificationReason).trim(),
+            timestamp: new Date()
+          }
+        ]
+      });
+
+      await Promise.all([
+        createNotification({
+          type: 'Expense Update',
+          title: `Modification Request Submitted (${requestId})`,
+          message: `Your modification request for ${exp.expenseId} has been submitted for Admin/Accountant review.`,
+          relatedModel: 'Expense',
+          relatedId: exp._id.toString(),
+          link: '/employee/expenses',
+          recipientEmployee: exp.employee,
+          dedupeKey: `exp-mod-emp-${created._id.toString()}`
+        }),
+        createNotification({
+          type: 'Expense Update',
+          title: `Expense Modification Request (${requestId})`,
+          message: `${exp.employeeName} requested changes to ${exp.expenseId}: ${String(modificationReason).trim()}`,
+          relatedModel: 'Expense',
+          relatedId: exp._id.toString(),
+          link: '/admin/expenses',
+          targetRoles: ['Super Admin', 'Admin', 'Accountant'],
+          dedupeKey: `exp-mod-adm-${created._id.toString()}`
+        })
+      ]);
+
+      await logActivity({
+        entityType: 'ExpenseModificationRequest',
+        entityId: created._id.toString(),
+        entityRef: requestId,
+        module: 'Expenses',
+        action: 'EXPENSE_MODIFICATION_REQUESTED',
+        targetType: 'Expense',
+        targetId: exp._id.toString(),
+        targetLabel: exp.expenseId,
+        description: `${req.user.name} raised ${requestId} for ${exp.expenseId}`,
+        user: req.user,
+        ipAddress: req.ip
+      });
+
+      res.status(201).json({ success: true, data: created, message: `Modification request ${requestId} submitted.` });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  }
+);
+
+router.patch(
+  '/expense-modifications/:id/respond',
+  authMiddleware,
+  uploadReceiptOrMedia.single('receipt'),
+  async (req, res) => {
+    try {
+      if (!requireMongo(res)) return;
+      const mod = await ExpenseModificationRequest.findById(req.params.id);
+      if (!mod) return res.status(404).json({ success: false, message: 'Modification request not found.' });
+      const isOwner = req.user.employeeObjectId && String(mod.employee) === String(req.user.employeeObjectId);
+      if (!isOwner && req.user.role !== 'Super Admin') {
+        return res.status(403).json({ success: false, message: 'Not authorized to respond to this request.' });
+      }
+      if (mod.status !== 'Additional Information Required') {
+        return res.status(400).json({ success: false, message: 'Additional information is not currently requested for this item.' });
+      }
+      const note = String(req.body.employeeNotes || '').trim();
+      const uploadedReceipt = req.file ? `/uploads/${req.file.filename}` : '';
+      if (!note && !uploadedReceipt) {
+        return res.status(400).json({ success: false, message: 'Please provide notes or a supporting attachment.' });
+      }
+
+      if (note) mod.employeeNotes = note;
+      if (uploadedReceipt) {
+        mod.supportingDocuments = [...(mod.supportingDocuments || []), uploadedReceipt];
+        mod.requestedChanges = { ...(mod.requestedChanges || {}), receiptUrl: uploadedReceipt };
+      }
+      mod.status = 'Pending Review';
+      mod.auditHistory.push({
+        action: 'EMPLOYEE_RESPONDED',
+        status: 'Pending Review',
+        by: req.user.id,
+        byName: req.user.name,
+        note: note || 'Uploaded additional supporting document',
+        timestamp: new Date()
+      });
+      await mod.save();
+
+      await createNotification({
+        type: 'Expense Update',
+        title: `Info Provided for ${mod.requestId}`,
+        message: `${mod.employeeName} responded to your information request on ${mod.expenseId}.`,
+        relatedModel: 'Expense',
+        relatedId: mod.expense.toString(),
+        link: '/admin/expenses',
+        targetRoles: ['Super Admin', 'Admin', 'Accountant'],
+        dedupeKey: `exp-mod-resp-${mod._id.toString()}-${mod.auditHistory.length}`
+      });
+
+      res.json({ success: true, data: mod, message: 'Response submitted for review.' });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  }
+);
+
+router.patch('/expense-modifications/:id/cancel', authMiddleware, async (req, res) => {
+  try {
+    if (!requireMongo(res)) return;
+    const mod = await ExpenseModificationRequest.findById(req.params.id);
+    if (!mod) return res.status(404).json({ success: false, message: 'Modification request not found.' });
+    const isOwner = req.user.employeeObjectId && String(mod.employee) === String(req.user.employeeObjectId);
+    if (!isOwner && req.user.role !== 'Super Admin') {
+      return res.status(403).json({ success: false, message: 'Not authorized to cancel this request.' });
+    }
+    if (!['Pending Review', 'Additional Information Required'].includes(mod.status)) {
+      return res.status(400).json({ success: false, message: `Cannot cancel request with status ${mod.status}.` });
+    }
+
+    mod.status = 'Cancelled';
+    mod.auditHistory.push({
+      action: 'CANCELLED',
+      status: 'Cancelled',
+      by: req.user.id,
+      byName: req.user.name,
+      note: 'Cancelled by employee',
+      timestamp: new Date()
+    });
+    await mod.save();
+
+    await createNotification({
+      type: 'Expense Update',
+      title: `Modification Request Cancelled (${mod.requestId})`,
+      message: `${mod.employeeName} cancelled modification request ${mod.requestId} for ${mod.expenseId}.`,
+      relatedModel: 'Expense',
+      relatedId: mod.expense.toString(),
+      link: '/admin/expenses',
+      targetRoles: ['Super Admin', 'Admin', 'Accountant'],
+      dedupeKey: `exp-mod-cancel-${mod._id.toString()}`
+    });
+
+    res.json({ success: true, data: mod, message: 'Modification request cancelled.' });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+router.patch(
+  '/expense-modifications/:id/review',
+  authMiddleware,
+  authorizeAny('expenses.approve', 'expenses.manage'),
+  async (req, res) => {
+    try {
+      if (!requireMongo(res)) return;
+      const { decision, adminRemarks = '', confirmAccountingVerification = false } = req.body;
+      if (!['approve', 'reject', 'request_info'].includes(decision)) {
+        return res.status(400).json({ success: false, message: 'Decision must be approve, reject, or request_info.' });
+      }
+
+      const mod = await ExpenseModificationRequest.findById(req.params.id);
+      if (!mod) return res.status(404).json({ success: false, message: 'Modification request not found.' });
+      if (!['Pending Review', 'Additional Information Required'].includes(mod.status)) {
+        return res.status(400).json({ success: false, message: `Request is already ${mod.status}.` });
+      }
+      if (
+        req.user.role !== 'Super Admin' &&
+        req.user.employeeObjectId &&
+        String(mod.employee) === String(req.user.employeeObjectId)
+      ) {
+        return res.status(403).json({ success: false, message: 'You cannot approve or reject your own modification request.' });
+      }
+      if (['reject', 'request_info'].includes(decision) && !String(adminRemarks).trim()) {
+        return res.status(400).json({ success: false, message: 'Remarks are required when rejecting or requesting more information.' });
+      }
+
+      if (decision === 'reject') {
+        mod.status = 'Rejected';
+        mod.adminRemarks = String(adminRemarks).trim();
+        mod.reviewedBy = req.user.id;
+        mod.reviewedByName = req.user.name;
+        mod.reviewedAt = new Date();
+        mod.auditHistory.push({
+          action: 'REJECTED',
+          status: 'Rejected',
+          by: req.user.id,
+          byName: req.user.name,
+          note: mod.adminRemarks,
+          timestamp: new Date()
+        });
+        await mod.save();
+
+        await createNotification({
+          type: 'Expense Update',
+          title: `Modification Rejected (${mod.requestId})`,
+          message: `Your modification request for ${mod.expenseId} was rejected: ${mod.adminRemarks}`,
+          relatedModel: 'Expense',
+          relatedId: mod.expense.toString(),
+          link: '/employee/expenses',
+          recipientEmployee: mod.employee,
+          dedupeKey: `exp-mod-rej-${mod._id.toString()}`
+        });
+
+        await logActivity({
+          entityType: 'ExpenseModificationRequest',
+          entityId: mod._id.toString(),
+          entityRef: mod.requestId,
+          module: 'Expenses',
+          action: 'EXPENSE_MODIFICATION_REJECTED',
+          targetType: 'Expense',
+          targetId: mod.expense.toString(),
+          targetLabel: mod.expenseId,
+          description: `${req.user.name} rejected ${mod.requestId}: ${mod.adminRemarks}`,
+          user: req.user,
+          ipAddress: req.ip
+        });
+
+        return res.json({ success: true, data: mod, message: 'Modification request rejected.' });
+      }
+
+      if (decision === 'request_info') {
+        mod.status = 'Additional Information Required';
+        mod.adminRemarks = String(adminRemarks).trim();
+        mod.reviewedBy = req.user.id;
+        mod.reviewedByName = req.user.name;
+        mod.reviewedAt = new Date();
+        mod.auditHistory.push({
+          action: 'INFO_REQUESTED',
+          status: 'Additional Information Required',
+          by: req.user.id,
+          byName: req.user.name,
+          note: mod.adminRemarks,
+          timestamp: new Date()
+        });
+        await mod.save();
+
+        await createNotification({
+          type: 'Expense Update',
+          title: `More Info Needed (${mod.requestId})`,
+          message: `${req.user.name} requested additional information for ${mod.expenseId}: ${mod.adminRemarks}`,
+          relatedModel: 'Expense',
+          relatedId: mod.expense.toString(),
+          link: '/employee/expenses',
+          recipientEmployee: mod.employee,
+          dedupeKey: `exp-mod-info-${mod._id.toString()}-${mod.auditHistory.length}`
+        });
+
+        return res.json({ success: true, data: mod, message: 'Requested additional information from employee.' });
+      }
+
+      // decision === 'approve'
+      const exp = await Expense.findById(mod.expense);
+      if (!exp) return res.status(404).json({ success: false, message: 'Original expense no longer exists.' });
+
+      if (
+        mod.expenseUpdatedAtSnapshot &&
+        exp.updatedAt &&
+        new Date(exp.updatedAt).getTime() !== new Date(mod.expenseUpdatedAtSnapshot).getTime()
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: 'Concurrent modification detected: the original expense was changed after this request was created.'
+        });
+      }
+
+      if ((exp.paymentStatus === 'Paid' || exp.approvalStatus === 'Paid') && !confirmAccountingVerification) {
+        return res.status(400).json({
+          success: false,
+          message: 'This expense is already Paid/Reconciled. Accounting verification confirmation is required before applying changes.'
+        });
+      }
+
+      const applyExpenseAndMod = async (session = null) => {
+        const changes = mod.requestedChanges || {};
+        if (changes.category !== undefined) {
+          exp.category = changes.category;
+          const catDoc = await ExpenseCategory.findOne({ name: new RegExp(`^${escapeRegex(changes.category)}$`, 'i') });
+          if (catDoc) exp.categoryRef = catDoc._id;
+        }
+        if (changes.expenseDate !== undefined) exp.expenseDate = new Date(changes.expenseDate);
+        if (changes.amount !== undefined) {
+          exp.amount = Number(changes.amount);
+          exp.totalAmount = Number((exp.amount + Number(exp.gstAmount || 0)).toFixed(2));
+        }
+        if (changes.description !== undefined) exp.description = changes.description;
+        if (changes.paymentMethod !== undefined) exp.paymentMethod = changes.paymentMethod;
+        if (changes.notes !== undefined) exp.notes = changes.notes;
+        if (changes.receiptUrl !== undefined) exp.receiptUrl = changes.receiptUrl;
+
+        exp.auditHistory = exp.auditHistory || [];
+        exp.auditHistory.push({
+          action: 'MODIFICATION_APPROVED',
+          status: exp.approvalStatus,
+          by: req.user.id,
+          byName: req.user.name,
+          note: `Applied ${mod.requestId}: ${mod.modificationReason}`,
+          timestamp: new Date()
+        });
+
+        mod.status = 'Approved';
+        mod.accountingVerified = Boolean(confirmAccountingVerification);
+        mod.adminRemarks = String(adminRemarks || '').trim();
+        mod.reviewedBy = req.user.id;
+        mod.reviewedByName = req.user.name;
+        mod.reviewedAt = new Date();
+        mod.auditHistory.push({
+          action: 'APPROVED',
+          status: 'Approved',
+          by: req.user.id,
+          byName: req.user.name,
+          note: mod.adminRemarks || 'Approved and applied to original expense',
+          timestamp: new Date()
+        });
+
+        if (session) {
+          await exp.save({ session });
+          await mod.save({ session });
+        } else {
+          await exp.save();
+          await mod.save();
+        }
+      };
+
+      const session = await mongoose.startSession().catch(() => null);
+      if (session) {
+        try {
+          await session.withTransaction(async () => {
+            await applyExpenseAndMod(session);
+          });
+        } catch (txErr) {
+          // Fallback if standalone MongoDB does not support multi-document transactions
+          if (/Transaction numbers are only allowed on a replica set/i.test(txErr.message)) {
+            await applyExpenseAndMod(null);
+          } else {
+            throw txErr;
+          }
+        } finally {
+          await session.endSession();
+        }
+      } else {
+        await applyExpenseAndMod(null);
+      }
+
+      await createNotification({
+        type: 'Expense Update',
+        title: `Modification Approved (${mod.requestId})`,
+        message: `Your modification request for ${exp.expenseId} has been approved by ${req.user.name}.`,
+        relatedModel: 'Expense',
+        relatedId: exp._id.toString(),
+        link: '/employee/expenses',
+        recipientEmployee: mod.employee,
+        dedupeKey: `exp-mod-app-${mod._id.toString()}`
+      });
+
+      await logActivity({
+        entityType: 'ExpenseModificationRequest',
+        entityId: mod._id.toString(),
+        entityRef: mod.requestId,
+        module: 'Expenses',
+        action: 'EXPENSE_MODIFICATION_APPROVED',
+        targetType: 'Expense',
+        targetId: exp._id.toString(),
+        targetLabel: exp.expenseId,
+        description: `${req.user.name} approved ${mod.requestId} and updated ${exp.expenseId}`,
+        user: req.user,
+        ipAddress: req.ip
+      });
+
+      res.json({ success: true, data: mod, expense: exp, message: `Modification request ${mod.requestId} approved and applied.` });
+    } catch (err) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  }
+);
 
 export default router;

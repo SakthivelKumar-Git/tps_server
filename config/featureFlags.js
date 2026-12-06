@@ -1,14 +1,14 @@
 export const DEFAULT_FEATURE_FLAGS = {
-  hrManagementEnabled: false,
-  dailyAttendance: false,
-  attendanceReports: false,
-  shiftManagement: false,
-  holidayManagement: false,
+  hrManagementEnabled: true,
+  dailyAttendance: true,
+  attendanceReports: true,
+  shiftManagement: true,
+  holidayManagement: true,
   salaryTemplates: false,
   payrollGeneration: false,
   salaryBreakdown: false,
   myPayslip: false,
-  myAttendance: false
+  myAttendance: true
 };
 
 export const getFeatureFlags = async (CompanySettingModel = null) => {

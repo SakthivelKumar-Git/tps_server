@@ -5,25 +5,181 @@ import { isMongoConnected } from '../config/db.js';
 import { store } from '../store/inMemoryStore.js';
 import { nextSequenceId, normalizePhone } from './sequence.js';
 
-export const computeStatusByEndDate = (endDate, currentStatus = 'Active') => {
-  if (currentStatus === 'Void' || currentStatus === 'Cancelled' || currentStatus === 'Renewed') {
+const IST_TIMEZONE = 'Asia/Kolkata';
+
+/**
+ * Converts a Date or ISO string to an IST date-only string ('YYYY-MM-DD').
+ */
+export const toIstDateKey = (input = new Date()) => {
+  if (!input) return null;
+  const d = new Date(input);
+  if (Number.isNaN(d.getTime())) return null;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(d);
+};
+
+/**
+ * Date-only difference in whole days between two dates in Asia/Kolkata timezone.
+ * Positive if target > base, 0 if same IST calendar day, negative if target < base.
+ */
+export const diffDaysIST = (targetDate, baseDate = new Date()) => {
+  const targetKey = toIstDateKey(targetDate);
+  const baseKey = toIstDateKey(baseDate);
+  if (!targetKey || !baseKey) return null;
+  const tMs = Date.parse(`${targetKey}T00:00:00Z`);
+  const bMs = Date.parse(`${baseKey}T00:00:00Z`);
+  return Math.round((tMs - bMs) / (1000 * 60 * 60 * 24));
+};
+
+export const suggestAmcStartDateAfterWarranty = (warrantyEndDate) => {
+  const key = toIstDateKey(warrantyEndDate);
+  if (!key) return null;
+  const dt = new Date(`${key}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + 1);
+  return dt.toISOString().slice(0, 10);
+};
+
+export const computeAmcStatus = ({ startDate, endDate, currentStatus = 'Active' } = {}) => {
+  if (currentStatus === 'Cancelled' || currentStatus === 'Renewed') {
     return currentStatus;
   }
-  if (!endDate) return 'Active';
-  const now = new Date();
-  const end = new Date(endDate);
-  if (Number.isNaN(end.getTime())) return currentStatus || 'Pending Verification';
-  const diffDays = Math.ceil((end.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-  if (diffDays < 0) return 'Expired';
-  if (diffDays <= 30) return 'Expiring Soon';
+  if (!endDate) return currentStatus || 'Active';
+  const today = new Date();
+  if (startDate) {
+    const startDiff = diffDaysIST(startDate, today);
+    if (startDiff !== null && startDiff > 0) {
+      return 'Upcoming';
+    }
+  }
+  const daysLeft = diffDaysIST(endDate, today);
+  if (daysLeft === null) return currentStatus || 'Pending Verification';
+  if (daysLeft < 0) return 'Expired';
+  if (daysLeft <= 30) return 'Expiring Soon';
   return 'Active';
 };
 
+export const computeWarrantyStatus = ({ endDate, currentStatus = 'Active', reminderDays = 30 } = {}) => {
+  if (currentStatus === 'Void') return 'Void';
+  if (!endDate) return currentStatus || 'Active';
+  const daysLeft = diffDaysIST(endDate, new Date());
+  if (daysLeft === null) return currentStatus || 'Active';
+  if (daysLeft < 0) return 'Expired';
+  if (daysLeft <= Number(reminderDays || 30)) return 'Expiring Soon';
+  return 'Active';
+};
+
+export const computeStatusByEndDate = (endDate, currentStatus = 'Active', startDate = null) => {
+  if (currentStatus === 'Void') {
+    return 'Void';
+  }
+  return computeAmcStatus({ startDate, endDate, currentStatus });
+};
+
 export const safeDaysRemaining = (endDate) => {
-  if (!endDate) return null;
-  const end = new Date(endDate);
-  if (Number.isNaN(end.getTime())) return null;
-  return Math.ceil((end.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
+  return diffDaysIST(endDate, new Date());
+};
+
+const FREQUENCY_MONTHS = {
+  Monthly: 1,
+  Quarterly: 3,
+  'Half-Yearly': 6,
+  Annual: 12,
+  Yearly: 12
+};
+
+const addMonthsToIstKey = (dateKey, monthsToAdd) => {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1 + monthsToAdd, d));
+  return dt.toISOString().slice(0, 10);
+};
+
+/**
+ * Calculates the next maintenance date in Asia/Kolkata strictly within [startDate, endDate]
+ * and strictly in the future (> todayIST). Returns null if the contract is expired or no valid date exists.
+ */
+export const calculateNextMaintenanceDate = ({
+  startDate,
+  endDate,
+  serviceFrequency = 'Quarterly',
+  referenceDate = new Date()
+} = {}) => {
+  const startKey = toIstDateKey(startDate);
+  const endKey = toIstDateKey(endDate);
+  const todayKey = toIstDateKey(referenceDate);
+  if (!startKey || !endKey || !todayKey) return null;
+  if (endKey < todayKey || endKey < startKey) return null; // Expired or invalid contract
+
+  const stepMonths = FREQUENCY_MONTHS[serviceFrequency] || 3;
+  for (let i = 1; i <= 60; i += 1) {
+    const candidate = addMonthsToIstKey(startKey, stepMonths * i);
+    if (candidate > endKey) break;
+    if (candidate > todayKey && candidate >= startKey) {
+      return new Date(`${candidate}T00:00:00.000Z`);
+    }
+  }
+
+  // If 1 full cycle exceeds endDate (short contract), use endKey only if strictly in future
+  if (endKey > todayKey && endKey >= startKey) {
+    return new Date(`${endKey}T00:00:00.000Z`);
+  }
+  return null;
+};
+
+/**
+ * Authoritative validation for Next Maintenance Date in Asia/Kolkata:
+ * - Must not be earlier than today (IST)
+ * - Must be within [startDate, endDate]
+ */
+export const validateNextMaintenanceDate = ({
+  nextMaintenanceDate,
+  startDate,
+  endDate,
+  referenceDate = new Date()
+} = {}) => {
+  if (!nextMaintenanceDate) return { valid: true, value: null };
+  const nextKey = toIstDateKey(nextMaintenanceDate);
+  const startKey = toIstDateKey(startDate);
+  const endKey = toIstDateKey(endDate);
+  const todayKey = toIstDateKey(referenceDate);
+
+  if (!nextKey) {
+    return { valid: false, message: 'Invalid Next Maintenance Date.' };
+  }
+  if (!startKey || !endKey) {
+    return { valid: false, message: 'AMC Start Date and End Date are required to validate Next Maintenance Date.' };
+  }
+  if (endKey < todayKey) {
+    return { valid: false, message: 'Cannot schedule a future maintenance date for an expired AMC contract.' };
+  }
+  if (nextKey < todayKey) {
+    return { valid: false, message: 'Next Maintenance Date cannot be earlier than today.' };
+  }
+  if (nextKey < startKey || nextKey > endKey) {
+    return {
+      valid: false,
+      message: `Next Maintenance Date must be within the AMC contract period (${startKey} to ${endKey}).`
+    };
+  }
+  return { valid: true, value: new Date(`${nextKey}T00:00:00.000Z`) };
+};
+
+export const computeMaintenanceStatus = ({ nextMaintenanceDate, endDate, amcStatus } = {}) => {
+  if (['Cancelled', 'Renewed', 'Expired'].includes(amcStatus)) {
+    return 'Not Scheduled';
+  }
+  if (!nextMaintenanceDate) {
+    return 'Not Scheduled';
+  }
+  const diff = diffDaysIST(nextMaintenanceDate, new Date());
+  if (diff === null) return 'Not Scheduled';
+  if (diff < 0) return 'Overdue';
+  if (diff === 0) return 'Due Today';
+  if (diff <= 7) return 'Due Soon';
+  return 'Scheduled';
 };
 
 export const findOrCreateCustomer = async (payload, session = null) => {

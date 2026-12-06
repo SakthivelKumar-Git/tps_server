@@ -14,7 +14,7 @@ import { store } from '../store/inMemoryStore.js';
 import { authMiddleware, getAccessibleEmployeeIds, requirePermission, validateRequest } from '../middleware/auth.js';
 import { nextSequenceId, normalizePhone } from '../utils/sequence.js';
 import { validateContactFields, formatApiError } from '../utils/validators.js';
-import { escapeRegex, logActivity, parsePagination, stripImmutableFields } from '../utils/crmHelpers.js';
+import { computeAmcStatus, computeMaintenanceStatus, escapeRegex, logActivity, parsePagination, safeDaysRemaining, stripImmutableFields } from '../utils/crmHelpers.js';
 import { filterAndPaginateMemory } from '../utils/memoryQuery.js';
 
 const router = express.Router();
@@ -182,6 +182,18 @@ router.get('/:id', authMiddleware, requirePermission('customers:view'), async (r
         FollowUp.find({ customer: customer._id }).sort({ followUpDate: -1 })
       ]);
 
+      const enrichedAmcs = amcContracts.map((a) => {
+        const j = a.toJSON();
+        j.amcStatus = computeAmcStatus({ startDate: j.startDate, endDate: j.endDate, currentStatus: j.amcStatus });
+        j.daysRemaining = safeDaysRemaining(j.endDate);
+        j.maintenanceStatus = computeMaintenanceStatus({
+          nextMaintenanceDate: j.nextMaintenanceDate,
+          endDate: j.endDate,
+          amcStatus: j.amcStatus
+        });
+        return j;
+      });
+
       return res.json({
         success: true,
         data: {
@@ -190,7 +202,7 @@ router.get('/:id', authMiddleware, requirePermission('customers:view'), async (r
           serviceBookings,
           serviceRecords,
           warranties,
-          amcContracts,
+          amcContracts: enrichedAmcs,
           followUps
         }
       });

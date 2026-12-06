@@ -122,7 +122,15 @@ export const authMiddleware = async (req, res, next) => {
         portalAccess: liveUser.portalAccess !== false,
         permissions: effectivePerms,
         featureFlags,
-        uiPreferences: liveUser.uiPreferences || {}
+        uiPreferences: liveUser.uiPreferences || {},
+        tablePreferences: liveUser.tablePreferences || {},
+        ...(decoded.impersonatedBy
+          ? {
+              impersonatedBy: String(decoded.impersonatedBy),
+              impersonatedByName: String(decoded.impersonatedByName || ''),
+              impersonatedByRole: String(decoded.impersonatedByRole || 'Super Admin')
+            }
+          : {})
       };
       return next();
     }

@@ -366,25 +366,32 @@ router.get('/reports/:type', authMiddleware, requirePermission('reports:view'), 
 });
 
 // ==================== NOTIFICATIONS, PREFERENCES & PUSH SUBSCRIPTIONS ====================
+function buildNotificationScopeQuery(user) {
+  const empObjId = user?.employeeObjectId;
+  const base = {
+    isCancelled: { $ne: true },
+    ...(user?.id ? { clearedBy: { $ne: user.id } } : {})
+  };
+  if (['Super Admin', 'Admin'].includes(user?.role)) {
+    return base;
+  }
+  return {
+    ...base,
+    $or: [
+      { recipientUser: user.id },
+      ...(empObjId ? [{ recipientEmployee: empObjId }] : []),
+      { targetRoles: user.role },
+      { recipientUser: null, recipientEmployee: null, targetRoles: { $size: 0 } }
+    ]
+  };
+}
+
 router.get('/notifications', authMiddleware, async (req, res) => {
   try {
     if (isMongoConnected()) {
-      const empObjId = req.user?.employeeObjectId;
-      const scopeQuery = {
-        isCancelled: { $ne: true },
-        ...(['Super Admin', 'Admin'].includes(req.user.role)
-          ? {}
-          : {
-              $or: [
-                { recipientUser: req.user.id },
-                ...(empObjId ? [{ recipientEmployee: empObjId }] : []),
-                { targetRoles: req.user.role },
-                { recipientUser: null, recipientEmployee: null, targetRoles: { $size: 0 } }
-              ]
-            })
-      };
+      const scopeQuery = buildNotificationScopeQuery(req.user);
       const [items, unreadCount] = await Promise.all([
-        Notification.find(scopeQuery).sort({ createdAt: -1 }).limit(80),
+        Notification.find(scopeQuery).sort({ createdAt: -1 }).limit(100),
         Notification.countDocuments({ ...scopeQuery, isRead: false })
       ]);
       return res.json({ success: true, unreadCount, data: items });
@@ -455,10 +462,11 @@ router.post('/notifications/sweep', authMiddleware, requireRole('Super Admin', '
   }
 });
 
-router.patch('/notifications/read-all', authMiddleware, async (_req, res) => {
+router.patch('/notifications/read-all', authMiddleware, async (req, res) => {
   try {
     if (isMongoConnected()) {
-      await Notification.updateMany({ isRead: false }, { isRead: true });
+      const scopeQuery = buildNotificationScopeQuery(req.user);
+      await Notification.updateMany({ ...scopeQuery, isRead: false }, { isRead: true });
       return res.json({ success: true, message: 'All notifications marked as read' });
     }
     store.notifications.forEach((n) => { n.isRead = true; });
@@ -468,15 +476,87 @@ router.patch('/notifications/read-all', authMiddleware, async (_req, res) => {
   }
 });
 
+router.delete('/notifications/clear-read', authMiddleware, async (req, res) => {
+  try {
+    if (isMongoConnected()) {
+      const scopeQuery = buildNotificationScopeQuery(req.user);
+      await Notification.updateMany(
+        { ...scopeQuery, isRead: true },
+        { $addToSet: { clearedBy: req.user.id } }
+      );
+      return res.json({ success: true, message: 'Read notifications cleared' });
+    }
+    store.notifications = store.notifications.filter((n) => !n.isRead);
+    res.json({ success: true, message: 'Read notifications cleared' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.delete('/notifications/clear-all', authMiddleware, async (req, res) => {
+  try {
+    if (isMongoConnected()) {
+      const scopeQuery = buildNotificationScopeQuery(req.user);
+      await Notification.updateMany(scopeQuery, { $addToSet: { clearedBy: req.user.id } });
+      return res.json({ success: true, message: 'All notifications cleared' });
+    }
+    store.notifications = [];
+    res.json({ success: true, message: 'All notifications cleared' });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 router.patch('/notifications/:id/read', authMiddleware, async (req, res) => {
   try {
     if (isMongoConnected()) {
-      const updated = await Notification.findByIdAndUpdate(req.params.id, { isRead: true }, { new: true });
+      const scopeQuery = buildNotificationScopeQuery(req.user);
+      const updated = await Notification.findOneAndUpdate(
+        { _id: req.params.id, ...scopeQuery },
+        { isRead: true },
+        { new: true }
+      );
       return res.json({ success: true, data: updated });
     }
     const n = store.notifications.find((x) => x.id === req.params.id);
     if (n) n.isRead = true;
     res.json({ success: true, data: n });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.patch('/notifications/:id/unread', authMiddleware, async (req, res) => {
+  try {
+    if (isMongoConnected()) {
+      const scopeQuery = buildNotificationScopeQuery(req.user);
+      const updated = await Notification.findOneAndUpdate(
+        { _id: req.params.id, ...scopeQuery },
+        { isRead: false },
+        { new: true }
+      );
+      return res.json({ success: true, data: updated });
+    }
+    const n = store.notifications.find((x) => x.id === req.params.id);
+    if (n) n.isRead = false;
+    res.json({ success: true, data: n });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.delete('/notifications/:id', authMiddleware, async (req, res) => {
+  try {
+    if (isMongoConnected()) {
+      const scopeQuery = buildNotificationScopeQuery(req.user);
+      await Notification.findOneAndUpdate(
+        { _id: req.params.id, ...scopeQuery },
+        { $addToSet: { clearedBy: req.user.id } }
+      );
+      return res.json({ success: true, message: 'Notification cleared' });
+    }
+    store.notifications = store.notifications.filter((x) => x.id !== req.params.id);
+    res.json({ success: true, message: 'Notification cleared' });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

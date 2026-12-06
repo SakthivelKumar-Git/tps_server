@@ -11,7 +11,39 @@ import User from '../models/User.js';
 import { isMongoConnected } from '../config/db.js';
 import { authorize, authorizeAny, authMiddleware } from '../middleware/auth.js';
 import { getMigrationStatus } from '../utils/migrator.js';
+import { getReminderSchedulerStatus, runScheduledReminders } from '../utils/notificationScheduler.js';
 import { escapeRegex, logActivity, parsePagination } from '../utils/crmHelpers.js';
+
+const SENSITIVE_KEY_RX = /(password|token|secret|smtpPass|apiKey|authorization|hash)/i;
+
+const sanitizeAuditValue = (val, depth = 0) => {
+  if (val === null || val === undefined || depth > 5) return val;
+  if (Array.isArray(val)) return val.map((item) => sanitizeAuditValue(item, depth + 1));
+  if (typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = SENSITIVE_KEY_RX.test(k) ? '••••••••' : sanitizeAuditValue(v, depth + 1);
+    }
+    return out;
+  }
+  return val;
+};
+
+const formatAuditLogRecord = (doc) => {
+  const obj = typeof doc.toJSON === 'function' ? doc.toJSON() : { ...doc, id: doc._id?.toString() };
+  const actorUser = obj.performedBy && typeof obj.performedBy === 'object' ? obj.performedBy : null;
+  return {
+    ...obj,
+    performedById: actorUser?._id?.toString() || obj.performedBy?.toString?.() || null,
+    performedByName: obj.performedByName || actorUser?.name || 'System',
+    performedByEmail: actorUser?.email || obj.metadata?.email || '',
+    userRole: obj.userRole || actorUser?.role || '',
+    previousValues: sanitizeAuditValue(obj.previousValues),
+    newValues: sanitizeAuditValue(obj.newValues),
+    changes: sanitizeAuditValue(obj.changes),
+    metadata: sanitizeAuditValue(obj.metadata || {})
+  };
+};
 
 const __filename = typeof import.meta?.url === 'string' ? fileURLToPath(import.meta.url) : '';
 const __dirname = __filename ? path.dirname(__filename) : process.cwd();
@@ -86,7 +118,8 @@ router.get('/health', authMiddleware, authorizeAny('system.view', 'system.manage
           heapUsedMB: Math.round(mem.heapUsed / 1048576),
           heapTotalMB: Math.round(mem.heapTotal / 1048576)
         },
-        activeUsers
+        activeUsers,
+        reminderScheduler: await getReminderSchedulerStatus()
       }
     });
   } catch (err) {
@@ -96,32 +129,129 @@ router.get('/health', authMiddleware, authorizeAny('system.view', 'system.manage
 
 router.get('/logs', authMiddleware, authorizeAny('system.view', 'audit.view'), async (req, res) => {
   try {
-    if (!isMongoConnected()) return res.json({ success: true, data: [], pagination: { total: 0, page: 1, limit: 25, totalPages: 1 } });
-    const { module: mod, action, search } = req.query;
+    if (!isMongoConnected()) {
+      return res.json({
+        success: true,
+        data: [],
+        facets: { modules: [], actions: [], roles: [], users: [] },
+        pagination: { total: 0, page: 1, limit: 25, totalPages: 1 }
+      });
+    }
+    const { module: mod, action, role, userId, status, startDate, endDate, search } = req.query;
     const { page, limit, skip } = parsePagination(req.query, ['createdAt'], 'createdAt');
 
     const query = {};
     if (mod && mod !== 'All') query.module = mod;
     if (action && action !== 'All') query.action = action;
-    // System Admin without payroll/financial permissions must not inspect private payroll details inside log metadata
-    if (!req.user.permissions.includes('*') && !req.user.permissions.includes('payroll.viewAll')) {
-      query.module = query.module || { $ne: 'Payroll' };
+    if (role && role !== 'All') query.userRole = role;
+    if (userId && userId !== 'All' && /^[a-f\d]{24}$/i.test(userId)) {
+      query.performedBy = userId;
     }
-    if (search && search.trim()) {
-      const rx = new RegExp(escapeRegex(search.trim()), 'i');
-      query.$or = [{ description: rx }, { performedByName: rx }, { entityRef: rx }, { targetLabel: rx }];
+    if (status && status !== 'All') {
+      query['metadata.status'] = status;
+    }
+    if (startDate || endDate) {
+      query.createdAt = {};
+      if (startDate) {
+        const s = new Date(startDate);
+        if (!Number.isNaN(s.getTime())) query.createdAt.$gte = s;
+      }
+      if (endDate) {
+        const e = new Date(endDate);
+        if (!Number.isNaN(e.getTime())) {
+          e.setHours(23, 59, 59, 999);
+          query.createdAt.$lte = e;
+        }
+      }
+      if (Object.keys(query.createdAt).length === 0) delete query.createdAt;
     }
 
-    const [data, total] = await Promise.all([
-      ActivityLog.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit),
-      ActivityLog.countDocuments(query)
+    // System Admin without payroll/financial permissions must not inspect private payroll details inside log metadata
+    const canViewPayroll = req.user.permissions.includes('*') || req.user.permissions.includes('payroll.viewAll');
+    if (!canViewPayroll) {
+      if (query.module === 'Payroll') {
+        return res.json({
+          success: true,
+          data: [],
+          facets: { modules: [], actions: [], roles: [], users: [] },
+          pagination: { total: 0, page: 1, limit, totalPages: 1 }
+        });
+      }
+      query.module = query.module || { $ne: 'Payroll' };
+    }
+
+    if (search && search.trim()) {
+      const rx = new RegExp(escapeRegex(search.trim()), 'i');
+      const matchingUsers = await User.find({ $or: [{ email: rx }, { name: rx }] })
+        .select('_id')
+        .limit(50)
+        .lean();
+      const matchedUserIds = matchingUsers.map((u) => u._id);
+      query.$or = [
+        { description: rx },
+        { performedByName: rx },
+        { module: rx },
+        { action: rx },
+        { entityId: rx },
+        { entityRef: rx },
+        { targetId: rx },
+        { targetLabel: rx },
+        ...(matchedUserIds.length > 0 ? [{ performedBy: { $in: matchedUserIds } }] : [])
+      ];
+    }
+
+    const [rows, total, distinctModules, distinctActions, distinctRoles, activeUsers] = await Promise.all([
+      ActivityLog.find(query)
+        .populate('performedBy', 'name email role')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      ActivityLog.countDocuments(query),
+      ActivityLog.distinct('module', canViewPayroll ? {} : { module: { $ne: 'Payroll' } }),
+      ActivityLog.distinct('action', canViewPayroll ? {} : { module: { $ne: 'Payroll' } }),
+      ActivityLog.distinct('userRole'),
+      User.find({ isActive: true }).select('name email role').sort({ name: 1 }).limit(100).lean()
     ]);
 
     res.json({
       success: true,
-      data,
+      data: rows.map(formatAuditLogRecord),
+      facets: {
+        modules: distinctModules.filter(Boolean).sort(),
+        actions: distinctActions.filter(Boolean).sort(),
+        roles: distinctRoles.filter(Boolean).sort(),
+        users: activeUsers.map((u) => ({ id: u._id.toString(), name: u.name, email: u.email, role: u.role }))
+      },
       pagination: { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) }
     });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.get('/logs/:id', authMiddleware, authorizeAny('system.view', 'audit.view'), async (req, res) => {
+  try {
+    if (!isMongoConnected() || !/^[a-f\d]{24}$/i.test(req.params.id)) {
+      return res.status(404).json({ success: false, message: 'Audit record not found.' });
+    }
+    const doc = await ActivityLog.findById(req.params.id).populate('performedBy', 'name email role');
+    if (!doc) {
+      return res.status(404).json({ success: false, message: 'Audit record not found.' });
+    }
+    const canViewPayroll = req.user.permissions.includes('*') || req.user.permissions.includes('payroll.viewAll');
+    if (!canViewPayroll && doc.module === 'Payroll') {
+      return res.status(403).json({ success: false, message: 'Forbidden: insufficient payroll audit permission.' });
+    }
+    res.json({ success: true, data: formatAuditLogRecord(doc) });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.post('/reminders/run', authMiddleware, authorize('system.manage'), async (_req, res) => {
+  try {
+    const result = await runScheduledReminders({ force: true, triggeredBy: 'manual' });
+    res.json({ success: true, data: result });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

@@ -7,6 +7,50 @@ const __filename = typeof import.meta?.url === 'string' ? fileURLToPath(import.m
 const __dirname = __filename ? path.dirname(__filename) : process.cwd();
 const DEFAULT_MIGRATIONS_DIR = path.resolve(__dirname, '../migrations');
 
+const MIGRATION_METADATA = {
+  '001_initial_crm_indexes_and_normalization.js': {
+    title: 'CRM Database Initialization & Index Optimization',
+    description: 'Initializes core CRM collection indexes and normalizes base record fields.'
+  },
+  '002_employee_security_and_salary_fields.js': {
+    title: 'Employee Security & Payroll Configuration',
+    description: 'Adds employee portal security fields, password reset tracking, and salary structure metadata.'
+  },
+  '003_rbac_enterprise_roles_and_users.js': {
+    title: 'Role-Based Access Control & User Management',
+    description: 'Configures enterprise RBAC roles, permission matrices, and user access defaults.'
+  }
+};
+
+const formatFallbackTitle = (filename = '') => {
+  const withoutVersion = filename.replace(/^\d+_/, '').replace(/\.js$/i, '');
+  return withoutVersion
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+};
+
+const resolveMigrationMeta = async (file) => {
+  const known = MIGRATION_METADATA[file.name];
+  if (known) return known;
+  try {
+    const mod = await import(pathToFileURL(file.fullPath).href);
+    if (mod?.meta?.title) {
+      return {
+        title: mod.meta.title,
+        description: mod.meta.description || ''
+      };
+    }
+  } catch {
+    // fallback if dynamic import fails during status check
+  }
+  return {
+    title: formatFallbackTitle(file.name) || `Database Update ${file.version}`,
+    description: 'Database schema and configuration update.'
+  };
+};
+
 const computeChecksum = (filePath) => {
   const content = fs.readFileSync(filePath, 'utf8');
   return crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
@@ -44,17 +88,23 @@ export const getMigrationStatus = async (db, migrationsDir = DEFAULT_MIGRATIONS_
   const applied = await col.find({}).sort({ version: 1 }).toArray();
   const appliedMap = new Map(applied.map((item) => [item.version, item]));
 
-  return files.map((file) => {
-    const rec = appliedMap.get(file.version);
-    return {
-      version: file.version,
-      name: file.name,
-      status: rec ? 'applied' : 'pending',
-      appliedAt: rec?.appliedAt || null,
-      batch: rec?.batch || null,
-      checksumMatch: rec ? rec.checksum === file.checksum : null
-    };
-  });
+  return Promise.all(
+    files.map(async (file) => {
+      const rec = appliedMap.get(file.version);
+      const meta = await resolveMigrationMeta(file);
+      return {
+        version: file.version,
+        name: file.name,
+        title: meta.title,
+        description: meta.description,
+        status: rec?.error ? 'failed' : rec ? 'applied' : 'pending',
+        appliedAt: rec?.appliedAt || null,
+        batch: rec?.batch || null,
+        checksumMatch: rec ? rec.checksum === file.checksum : null,
+        error: rec?.error || null
+      };
+    })
+  );
 };
 
 export const runMigrationsUp = async (db, migrationsDir = DEFAULT_MIGRATIONS_DIR) => {

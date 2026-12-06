@@ -42,6 +42,7 @@ const notificationSchema = new mongoose.Schema(
     pushDispatched: { type: Boolean, default: false },
     isRead: { type: Boolean, default: false },
     readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    clearedBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     dedupeKey: { type: String, sparse: true, unique: true }
   },
   { timestamps: true, collection: 'notifications' }
