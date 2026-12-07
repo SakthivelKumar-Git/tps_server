@@ -59,7 +59,9 @@ const userSchema = new mongoose.Schema(
       navbar:     { type: String, enum: ['sticky', 'static', 'hidden'], default: 'sticky' },
       layout:     { type: String, enum: ['compact', 'wide'], default: 'wide' },
       direction:  { type: String, enum: ['ltr', 'rtl'], default: 'ltr' }
-    }
+    },
+    // Per-user, per-module table column visibility preferences
+    tablePreferences: { type: mongoose.Schema.Types.Mixed, default: {} }
   },
   { timestamps: true, collection: 'users' }
 );

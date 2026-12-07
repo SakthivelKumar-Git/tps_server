@@ -19,6 +19,7 @@ import {
   parsePagination,
   stripImmutableFields
 } from '../utils/crmHelpers.js';
+import { validateContactFields } from '../utils/validators.js';
 import { filterAndPaginateMemory } from '../utils/memoryQuery.js';
 
 const router = express.Router();
@@ -34,6 +35,14 @@ export const createServiceEnquiryHandler = async (req, res) => {
         success: false,
         message: 'Customer Name, Mobile Number, and Service Type are required.'
       });
+    }
+
+    const check = validateContactFields(
+      { phone, altPhone: req.body.altPhone, email: req.body.email },
+      { phoneRequired: true, emailRequired: false }
+    );
+    if (!check.valid) {
+      return res.status(400).json({ success: false, message: check.message, errors: check.errors });
     }
 
     const submissionToken = (req.body.submissionToken || '').trim() || undefined;
@@ -373,6 +382,18 @@ router.get('/:id', authMiddleware, requirePermission('serviceEnquiries:view'), a
 const updateEnquiryHandler = async (req, res) => {
   try {
     const update = stripImmutableFields(req.body);
+    const check = validateContactFields(
+      {
+        phone: update.phone !== undefined ? update.phone : undefined,
+        altPhone: update.altPhone !== undefined ? update.altPhone : undefined,
+        email: update.email !== undefined ? update.email : undefined
+      },
+      { phoneRequired: update.phone !== undefined, emailRequired: false }
+    );
+    if (!check.valid) {
+      return res.status(400).json({ success: false, message: check.message, errors: check.errors });
+    }
+    if (update.email !== undefined) update.email = check.normalizedEmail;
     if (update.status === 'Pending') update.status = 'Pending Review';
 
     if (isMongoConnected()) {

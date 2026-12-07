@@ -1,4 +1,5 @@
 import { normalizePhone, syncMemoryCounterSeed } from '../utils/sequence.js';
+import { WEBSITE_BRANDS, WEBSITE_SERVICES, WEBSITE_WHY_CHOOSE_US } from '../seeders/websiteContentSeeder.js';
 
 /**
  * Clean fallback state holder with ZERO static/dummy business records.
@@ -6,12 +7,12 @@ import { normalizePhone, syncMemoryCounterSeed } from '../utils/sequence.js';
  */
 class InMemoryStore {
   constructor() {
-    this.brands = [];
+    this.brands = WEBSITE_BRANDS.map((brand) => ({ ...brand }));
     this.products = [];
-    this.services = [];
+    this.services = WEBSITE_SERVICES.map((service) => ({ ...service }));
     this.roles = [];
     this.productCategories = [];
-    this.serviceCategories = [];
+    this.serviceCategories = [...new Set(WEBSITE_SERVICES.map((service) => service.category))].map((name, index) => ({ id: `website-category-${index + 1}`, name, slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'), status: 'Active' }));
     this.serviceTypes = [];
     this.serviceAreas = [];
     this.employees = [];
@@ -47,12 +48,29 @@ class InMemoryStore {
     this.companySettings = {
       id: 'default',
       companyName: 'TRUE POWER SOLUTIONS',
-      proprietor: '',
-      email: '',
-      primaryPhone: '',
-      secondaryPhone: '',
-      whatsappNumber: '',
-      address: '',
+      description: 'TRUE POWER SOLUTIONS provides water pump, pressure booster, electric motor, heat pump, water heater, rainwater filtration and water softener solutions for residential and commercial customers in Salem, Tamil Nadu.',
+      logoUrl: '/assets/images/tps-logo.png',
+      proprietor: 'A. Loganathan B.E.',
+      email: 'loganengg@gmail.com',
+      primaryPhone: '9159787878',
+      secondaryPhone: '9486666645',
+      whatsappNumber: '919159787878',
+      address: '99/87, Swarnapuri Annexe, Near ANS Dhiviyam, Omalur Main Road, Kuranguchavadi, Salem – 636 004, Tamil Nadu, India.',
+      copyrightText: 'Copyright © 2026 TRUE POWER SOLUTIONS. All rights reserved.',
+      footerTagline: 'Authorised Channel Partner – Salem, Tamil Nadu.',
+      quickLinks: [
+        { name: 'Home', path: '/' }, { name: 'About Us', path: '/about' }, { name: 'Services', path: '/services' },
+        { name: 'Brands', path: '/brands' }, { name: 'Products', path: '/products' }, { name: 'Projects', path: '/projects' },
+        { name: 'Contact', path: '/contact' }, { name: 'Admin Portal', path: '/admin/login' }
+      ],
+      footerSections: ['company', 'links', 'brands', 'contact'],
+      homepageSections: {
+        servicesTitle: 'Certified Installation, Repair & Maintenance', servicesLinkLabel: 'View All Services',
+        whyChooseUsTitle: 'Why Customers & Businesses Rely on Us', servicesVisible: true, whyVisible: true,
+        heroBadge: 'AUTHORISED CHANNEL PARTNER · SALEM, TAMIL NADU', consultationBadge: 'Technical Consultation · Salem',
+        order: { hero: 0, brands: 1, about: 2, services: 3, why: 4, consultation: 5 }
+      },
+      whyChooseUs: WEBSITE_WHY_CHOOSE_US.map((item) => ({ ...item })),
       businessHours: '',
       gstNumber: '',
       timeSlots: ['09:00 AM - 11:00 AM', '11:00 AM - 01:00 PM', '02:00 PM - 04:00 PM', '04:00 PM - 06:00 PM'],

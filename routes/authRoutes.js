@@ -67,7 +67,7 @@ const issueRefreshToken = async (user, req, res, rememberMe = false) => {
   return rawToken;
 };
 
-const buildAuthPayload = async (user, expiresIn = '1d') => {
+const buildAuthPayload = async (user, expiresIn = '1d', extraClaims = {}) => {
   const normalizedRole = normalizeRole(user.role);
   const [roleDoc, empDoc, featureFlags] = await Promise.all([
     (user.roleId || user.roleRef ? Role.findById(user.roleId || user.roleRef) : null) ||
@@ -93,7 +93,14 @@ const buildAuthPayload = async (user, expiresIn = '1d') => {
       role: normalizedRole,
       name: user.name,
       tokenVersion: user.tokenVersion || 0,
-      employeeObjectId: empDoc?._id?.toString() || ''
+      employeeObjectId: empDoc?._id?.toString() || '',
+      ...(extraClaims.impersonatedBy
+        ? {
+            impersonatedBy: extraClaims.impersonatedBy,
+            impersonatedByName: extraClaims.impersonatedByName || '',
+            impersonatedByRole: extraClaims.impersonatedByRole || 'Super Admin'
+          }
+        : {})
     },
     getJwtSecret(),
     { expiresIn }
@@ -117,7 +124,15 @@ const buildAuthPayload = async (user, expiresIn = '1d') => {
       portalAccess: user.portalAccess !== false,
       permissions,
       featureFlags,
-      uiPreferences: user.uiPreferences || {}
+      uiPreferences: user.uiPreferences || {},
+      tablePreferences: user.tablePreferences || {},
+      ...(extraClaims.impersonatedBy
+        ? {
+            impersonatedBy: extraClaims.impersonatedBy,
+            impersonatedByName: extraClaims.impersonatedByName || '',
+            impersonatedByRole: extraClaims.impersonatedByRole || 'Super Admin'
+          }
+        : {})
     }
   };
 };
@@ -559,9 +574,161 @@ router.put('/preferences', authMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, message: 'No valid preference fields provided.' });
     }
 
-    await User.updateOne({ _id: req.user.id }, { $set: prefs });
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user.id,
+      { $set: prefs },
+      { new: true, select: 'uiPreferences' }
+    );
 
-    res.json({ success: true, message: 'Preferences saved.' });
+    res.json({
+      success: true,
+      message: 'Preferences saved.',
+      uiPreferences: updatedUser?.uiPreferences || {}
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ==================== TABLE COLUMN PREFERENCES ====================
+router.put('/table-preferences', authMiddleware, async (req, res) => {
+  try {
+    const rawKey = typeof req.body?.tableKey === 'string' ? req.body.tableKey.trim() : '';
+    const tableKey = rawKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    const visibleColumns = Array.isArray(req.body?.visibleColumns)
+      ? req.body.visibleColumns
+          .filter((k) => typeof k === 'string' && k.trim().length > 0)
+          .map((k) => k.trim().slice(0, 64))
+      : null;
+
+    if (!tableKey) {
+      return res.status(400).json({ success: false, message: 'Valid tableKey is required.' });
+    }
+    if (!visibleColumns) {
+      return res.status(400).json({ success: false, message: 'visibleColumns array is required.' });
+    }
+
+    if (!isMongoConnected() || !/^[a-f\d]{24}$/i.test(req.user.id)) {
+      return res.json({ success: true, message: 'Table preferences saved locally.', tablePreferences: { [tableKey]: visibleColumns } });
+    }
+
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user.id,
+      { $set: { [`tablePreferences.${tableKey}`]: visibleColumns } },
+      { new: true, select: 'tablePreferences' }
+    );
+
+    res.json({
+      success: true,
+      message: 'Table column preferences saved.',
+      tablePreferences: updatedUser?.tablePreferences || {}
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ==================== IMPERSONATION & PORTAL SWITCHING ====================
+router.post('/impersonate/:userId', authMiddleware, async (req, res) => {
+  try {
+    if (!isMongoConnected()) {
+      return res.status(503).json({ success: false, message: 'Database connection required.' });
+    }
+    if (req.user.role !== 'Super Admin' || req.user.impersonatedBy) {
+      return res.status(403).json({ success: false, message: 'Only an active Super Admin can impersonate an employee account.' });
+    }
+    const targetUser =
+      (await User.findById(req.params.userId)) ||
+      (await User.findOne({ employeeRef: req.params.userId }));
+    if (!targetUser) {
+      return res.status(404).json({ success: false, message: 'Target user account not found.' });
+    }
+    if (!targetUser.isActive || targetUser.portalAccess === false) {
+      return res.status(400).json({ success: false, message: 'Target account is inactive or portal access is disabled.' });
+    }
+
+    const authData = await buildAuthPayload(targetUser, '8h', {
+      impersonatedBy: req.user.id,
+      impersonatedByName: req.user.name,
+      impersonatedByRole: req.user.role
+    });
+
+    await logActivity({
+      user: req.user.id,
+      userName: req.user.name,
+      userRole: req.user.role,
+      action: 'IMPERSONATION_START',
+      module: 'Auth',
+      entityType: 'User',
+      entityId: targetUser._id.toString(),
+      description: `${req.user.name} masked into ${targetUser.name} (${targetUser.role})`,
+      ipAddress: req.ip || ''
+    });
+
+    res.json({
+      success: true,
+      token: authData.token,
+      user: authData.user,
+      message: `Switched to ${targetUser.name}'s view.`
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.post('/exit-impersonation', authMiddleware, async (req, res) => {
+  try {
+    if (!isMongoConnected()) {
+      return res.status(503).json({ success: false, message: 'Database connection required.' });
+    }
+    if (!req.user.impersonatedBy) {
+      return res.status(400).json({ success: false, message: 'No active impersonation session.' });
+    }
+    const adminUser = await User.findById(req.user.impersonatedBy);
+    if (!adminUser || !adminUser.isActive || normalizeRole(adminUser.role) !== 'Super Admin') {
+      return res.status(403).json({ success: false, message: 'Original Super Admin account is no longer authorized.' });
+    }
+
+    const authData = await buildAuthPayload(adminUser, '1d');
+
+    await logActivity({
+      user: adminUser._id.toString(),
+      userName: adminUser.name,
+      userRole: normalizeRole(adminUser.role),
+      action: 'IMPERSONATION_END',
+      module: 'Auth',
+      entityType: 'User',
+      entityId: req.user.id,
+      description: `${adminUser.name} exited masked view of ${req.user.name} and returned to Admin Portal`,
+      ipAddress: req.ip || ''
+    });
+
+    res.json({
+      success: true,
+      token: authData.token,
+      user: authData.user,
+      message: 'Restored Super Admin session.'
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.post('/portal-switch', authMiddleware, async (req, res) => {
+  try {
+    const { fromPortal = 'employee', toPortal = 'admin' } = req.body || {};
+    await logActivity({
+      user: req.user.id,
+      userName: req.user.name,
+      userRole: req.user.role,
+      action: 'PORTAL_SWITCH',
+      module: 'Auth',
+      entityType: 'Session',
+      entityId: req.user.id,
+      description: `${req.user.name} (${req.user.role}) switched from ${fromPortal} to ${toPortal} portal`,
+      ipAddress: req.ip || ''
+    });
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

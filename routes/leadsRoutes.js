@@ -11,6 +11,7 @@ import { isMongoConnected } from '../config/db.js';
 import { store } from '../store/inMemoryStore.js';
 import { authMiddleware, getAccessibleEmployeeIds, requirePermission, validateRequest } from '../middleware/auth.js';
 import { nextSequenceId, normalizePhone, runInTransaction } from '../utils/sequence.js';
+import { validateContactFields, formatApiError } from '../utils/validators.js';
 import {
   buildDateRangeFilter,
   createNotification,
@@ -38,8 +39,16 @@ export const createLeadHandler = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Customer name and phone number are required' });
     }
 
-    const normalizedPhone = normalizePhone(phone);
-    const email = (req.body.email || '').trim().toLowerCase();
+    const check = validateContactFields(
+      { phone, email: req.body.email },
+      { phoneRequired: true, emailRequired: false }
+    );
+    if (!check.valid) {
+      return res.status(400).json({ success: false, message: check.message, errors: check.errors });
+    }
+
+    const normalizedPhone = check.normalizedPhone || normalizePhone(phone);
+    const email = check.normalizedEmail;
     const submissionToken = (req.body.submissionToken || '').trim() || undefined;
     const allowDuplicate = Boolean(req.body.allowDuplicate);
 
@@ -249,7 +258,7 @@ export const createLeadHandler = async (req, res) => {
       data: created
     });
   } catch (err) {
-    res.status(err.statusCode || 400).json({ success: false, message: err.message });
+    res.status(err.statusCode || 400).json({ success: false, message: formatApiError(err, 'Failed to update lead.') });
   }
 };
 
@@ -373,9 +382,19 @@ router.get('/:id', authMiddleware, requirePermission('leads:view'), async (req, 
 const updateLeadHandler = async (req, res) => {
   try {
     const update = stripImmutableFields(req.body);
+    const check = validateContactFields(
+      {
+        phone: update.phone !== undefined ? update.phone : undefined,
+        email: update.email !== undefined ? update.email : undefined
+      },
+      { phoneRequired: update.phone !== undefined, emailRequired: false }
+    );
+    if (!check.valid) {
+      return res.status(400).json({ success: false, message: check.message, errors: check.errors });
+    }
     if (update.name && !update.customerName) update.customerName = update.name;
-    if (update.phone) update.normalizedPhone = normalizePhone(update.phone);
-    if (update.email !== undefined) update.email = String(update.email || '').trim().toLowerCase();
+    if (update.phone !== undefined) update.normalizedPhone = check.normalizedPhone || normalizePhone(update.phone);
+    if (update.email !== undefined) update.email = check.normalizedEmail;
     if (update.estimatedValue !== undefined) update.estimatedValue = Number(update.estimatedValue || 0);
 
     if (isMongoConnected()) {
@@ -395,9 +414,27 @@ const updateLeadHandler = async (req, res) => {
       if (update.assignedEmployee && mongoose.Types.ObjectId.isValid(update.assignedEmployee)) {
         const emp = await Employee.findById(update.assignedEmployee);
         if (emp) update.assignedEmployeeName = emp.name;
-      } else if (update.assignedEmployee === '') {
+      } else if (update.assignedEmployee === '' || update.assignedEmployee === null) {
         update.assignedEmployee = null;
         update.assignedEmployeeName = '';
+      }
+
+      if (update.dealer && mongoose.Types.ObjectId.isValid(update.dealer)) {
+        const dealerDoc = await Dealer.findById(update.dealer);
+        if (dealerDoc) update.dealerName = dealerDoc.businessName || dealerDoc.dealerName || '';
+      } else if (update.dealer === '' || update.dealer === null) {
+        update.dealer = null;
+        update.dealerName = '';
+      }
+
+      if (update.productRef === '' || (update.productRef && !mongoose.Types.ObjectId.isValid(update.productRef))) {
+        update.productRef = null;
+      }
+      if (update.customerId === '' || (update.customerId && !mongoose.Types.ObjectId.isValid(update.customerId))) {
+        update.customerId = null;
+      }
+      if (update.expectedCloseDate === '') {
+        update.expectedCloseDate = null;
       }
 
       const updated = await Lead.findOneAndUpdate(buildLeadLookup(req.params.id), update, { new: true });
@@ -423,7 +460,7 @@ const updateLeadHandler = async (req, res) => {
     store.leads[idx] = { ...store.leads[idx], ...update, name: update.customerName || store.leads[idx].customerName, updatedAt: new Date().toISOString() };
     res.json({ success: true, data: store.leads[idx] });
   } catch (err) {
-    res.status(err.statusCode || 400).json({ success: false, message: err.message });
+    res.status(err.statusCode || 400).json({ success: false, message: formatApiError(err, 'Failed to update lead.') });
   }
 };
 
@@ -605,7 +642,7 @@ router.post('/:id/convert', authMiddleware, requirePermission('leads:edit'), asy
       data: { lead, customer, createdCustomer: created }
     });
   } catch (err) {
-    res.status(err.statusCode || 400).json({ success: false, message: err.message });
+    res.status(err.statusCode || 400).json({ success: false, message: formatApiError(err, 'Failed to update lead.') });
   }
 });
 

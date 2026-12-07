@@ -105,6 +105,7 @@ export const PERMISSIONS_CATALOG = [
   // Master Catalog & Warranties/AMC
   { key: 'master.view', module: 'Master Data', action: 'view', description: 'View brands, products, service types, warranties, AMC' },
   { key: 'master.create', module: 'Master Data', action: 'create', description: 'Create master data / warranty / AMC records' },
+  { key: 'website.manage', module: 'Website Management', action: 'manage', description: 'Manage public website company, footer, brand, service, and homepage content' },
   { key: 'master.edit', module: 'Master Data', action: 'edit', description: 'Edit master data / warranty / AMC records' },
   { key: 'master.delete', module: 'Master Data', action: 'delete', description: 'Delete master data / warranty / AMC records' },
 
@@ -157,6 +158,7 @@ export const SYSTEM_ROLES = [
       'expenses.createOwn', 'expenses.viewOwn', 'expenses.viewAll', 'expenses.approve',
       'financials.view',
       'master.view', 'master.create', 'master.edit', 'master.delete',
+      'website.manage',
       'reports.viewBusiness', 'reports.viewTeam', 'reports.export',
       'settings.view', 'settings.manage',
       'audit.view', 'notifications.viewOwn', 'portal.access'

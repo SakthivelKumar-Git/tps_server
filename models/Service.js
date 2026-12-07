@@ -8,7 +8,17 @@ const serviceSchema = new mongoose.Schema(
     shortDescription: { type: String, default: '' },
     description: { type: String, default: '' },
     features: [{ type: String }],
-    icon: { type: String, default: 'Wrench' }
+    pumpModels: [{
+      name: { type: String, trim: true },
+      driveType: { type: String, enum: ['VFD', 'Non-VFD', 'Other'], default: 'Other' },
+      capacity: { type: String, trim: true, default: '' }
+    }],
+    icon: { type: String, default: 'Wrench' },
+    iconName: { type: String, default: 'Wrench' },
+    imageUrl: { type: String, default: '' },
+    featured: { type: Boolean, default: false },
+    isActive: { type: Boolean, default: true },
+    order: { type: Number, default: 0 }
   },
   { timestamps: true }
 );

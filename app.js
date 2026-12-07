@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import mongoose from 'mongoose';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -23,6 +24,7 @@ import orgRoutes from './routes/orgRoutes.js';
 import masterDataRoutes from './routes/masterDataRoutes.js';
 import reportsNotificationsSettingsRoutes from './routes/reportsNotificationsSettingsRoutes.js';
 import rbacRoutes from './routes/rbacRoutes.js';
+import attendanceRoutes from './routes/attendanceRoutes.js';
 import hrmsRoutes from './routes/hrmsRoutes.js';
 import systemAdminRoutes from './routes/systemAdminRoutes.js';
 
@@ -60,6 +62,23 @@ app.use(
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 app.use(sanitizeBody);
+
+// Centralized API Performance Monitoring
+app.use((req, res, next) => {
+  const start = performance.now();
+  const originalEnd = res.end;
+  res.end = function (...args) {
+    const durationMs = Math.round(performance.now() - start);
+    if (!res.headersSent) {
+      res.setHeader('X-Response-Time', `${durationMs}ms`);
+    }
+    if (durationMs > 500 && !req.originalUrl.startsWith('/uploads')) {
+      console.warn(`[PERF SLOW] ${req.method} ${req.originalUrl} ${res.statusCode} ${durationMs}ms`);
+    }
+    return originalEnd.apply(this, args);
+  };
+  next();
+});
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // Rate limiting (enabled for standalone Node, Cloudflare edge protects workers)
@@ -98,9 +117,13 @@ app.get('/', (_req, res) => {
 });
 
 app.get(['/health', '/api/health'], (_req, res) => {
-  res.json({
-    status: 'healthy',
-    database: isMongoConnected() ? 'mongodb' : 'in-memory-fallback',
+  const connected = isMongoConnected();
+  res.status(connected ? 200 : 503).json({
+    status: connected ? 'healthy' : 'unhealthy',
+    ready: connected,
+    database: connected ? 'mongodb' : 'disconnected',
+    databaseName: connected ? mongoose.connection.name : null,
+    readyState: mongoose.connection.readyState,
     timestamp: new Date().toISOString(),
     company: 'TRUE POWER SOLUTIONS'
   });
@@ -117,6 +140,7 @@ app.use('/api/service-bookings', serviceBookingsRoutes);
 app.use('/api/service-records', serviceRecordsRoutes);
 app.use('/api/followups', followUpsRoutes);
 app.use('/api/rbac', rbacRoutes);
+app.use('/api/hrms', attendanceRoutes);
 app.use('/api/hrms', hrmsRoutes);
 app.use('/api/system', systemAdminRoutes);
 app.use('/api', warrantiesAmcRoutes);

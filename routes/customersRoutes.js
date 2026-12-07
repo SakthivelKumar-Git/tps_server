@@ -13,7 +13,8 @@ import { isMongoConnected } from '../config/db.js';
 import { store } from '../store/inMemoryStore.js';
 import { authMiddleware, getAccessibleEmployeeIds, requirePermission, validateRequest } from '../middleware/auth.js';
 import { nextSequenceId, normalizePhone } from '../utils/sequence.js';
-import { escapeRegex, logActivity, parsePagination, stripImmutableFields } from '../utils/crmHelpers.js';
+import { validateContactFields, formatApiError } from '../utils/validators.js';
+import { computeAmcStatus, computeMaintenanceStatus, escapeRegex, logActivity, parsePagination, safeDaysRemaining, stripImmutableFields } from '../utils/crmHelpers.js';
 import { filterAndPaginateMemory } from '../utils/memoryQuery.js';
 
 const router = express.Router();
@@ -181,6 +182,18 @@ router.get('/:id', authMiddleware, requirePermission('customers:view'), async (r
         FollowUp.find({ customer: customer._id }).sort({ followUpDate: -1 })
       ]);
 
+      const enrichedAmcs = amcContracts.map((a) => {
+        const j = a.toJSON();
+        j.amcStatus = computeAmcStatus({ startDate: j.startDate, endDate: j.endDate, currentStatus: j.amcStatus });
+        j.daysRemaining = safeDaysRemaining(j.endDate);
+        j.maintenanceStatus = computeMaintenanceStatus({
+          nextMaintenanceDate: j.nextMaintenanceDate,
+          endDate: j.endDate,
+          amcStatus: j.amcStatus
+        });
+        return j;
+      });
+
       return res.json({
         success: true,
         data: {
@@ -189,7 +202,7 @@ router.get('/:id', authMiddleware, requirePermission('customers:view'), async (r
           serviceBookings,
           serviceRecords,
           warranties,
-          amcContracts,
+          amcContracts: enrichedAmcs,
           followUps
         }
       });
@@ -226,8 +239,15 @@ router.post(
   validateRequest,
   async (req, res) => {
     try {
-      const normalizedPhone = normalizePhone(req.body.phone);
-      const email = (req.body.email || '').trim().toLowerCase();
+      const check = validateContactFields(
+        { phone: req.body.phone, altPhone: req.body.altPhone, email: req.body.email },
+        { phoneRequired: true, emailRequired: false }
+      );
+      if (!check.valid) {
+        return res.status(400).json({ success: false, message: check.message, errors: check.errors });
+      }
+      const normalizedPhone = check.normalizedPhone || normalizePhone(req.body.phone);
+      const email = check.normalizedEmail;
 
       if (isMongoConnected()) {
         const dup = await Customer.findOne({
@@ -303,8 +323,19 @@ const assertCustomerAccess = async (user, customerId) => {
 router.put('/:id', authMiddleware, requirePermission('customers:edit'), async (req, res) => {
   try {
     const update = stripImmutableFields(req.body);
-    if (update.phone) update.normalizedPhone = normalizePhone(update.phone);
-    if (update.email !== undefined) update.email = String(update.email || '').trim().toLowerCase();
+    const check = validateContactFields(
+      {
+        phone: update.phone !== undefined ? update.phone : undefined,
+        altPhone: update.altPhone !== undefined ? update.altPhone : undefined,
+        email: update.email !== undefined ? update.email : undefined
+      },
+      { phoneRequired: update.phone !== undefined, emailRequired: false }
+    );
+    if (!check.valid) {
+      return res.status(400).json({ success: false, message: check.message, errors: check.errors });
+    }
+    if (update.phone !== undefined) update.normalizedPhone = check.normalizedPhone || normalizePhone(update.phone);
+    if (update.email !== undefined) update.email = check.normalizedEmail;
 
     if (isMongoConnected()) {
       const existing = await Customer.findById(req.params.id);
