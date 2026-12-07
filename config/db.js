@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import mongoose from 'mongoose';
 import CompanySetting from '../models/CompanySetting.js';
 import { seedAdminUser } from '../seeders/userSeeder.js';
@@ -46,13 +47,25 @@ export const connectDB = async () => {
     throw err;
   }
 
+  const connectOptions = {
+    dbName,
+    serverSelectionTimeoutMS: 10000,
+    maxPoolSize: 20,
+    minPoolSize: 5
+  };
+
   try {
-    const connection = await mongoose.connect(uri, {
-      dbName,
-      serverSelectionTimeoutMS: 10000,
-      maxPoolSize: 20,
-      minPoolSize: 5
-    });
+    let connection;
+    try {
+      connection = await mongoose.connect(uri, connectOptions);
+    } catch (srvErr) {
+      if (uri.startsWith('mongodb+srv://') && /querySrv/i.test(srvErr.message) && typeof dns.setServers === 'function') {
+        dns.setServers(['8.8.8.8', '1.1.1.1']);
+        connection = await mongoose.connect(uri, connectOptions);
+      } else {
+        throw srvErr;
+      }
+    }
     mongoConnected = true;
 
     console.log(`MongoDB Atlas Connected Successfully: ${connection.connection.host}`);
